@@ -1,5 +1,7 @@
 # slack-rex
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-kvkenyon-slack-rex-0ce97d21/badge.svg)](https://www.tensorblock.co/mcp/servers/github-kvkenyon-slack-rex-0ce97d21)
+
 > **Never open Electron Slack again.**  
 > A fast, single-binary, multi-workspace Slack terminal client & AI-agent bridge — works standalone in **Ghostty, Kitty, WezTerm, Alacritty, iTerm2, tmux, Zellij**, and any modern terminal, with optional deep integration for **[Rex](https://www.superlogical.com/rex)**.
 
