@@ -247,6 +247,12 @@ func (s *Store) migrate() error {
 			user_name  TEXT NOT NULL DEFAULT '',
 			updated_at INTEGER NOT NULL DEFAULT 0
 		);`,
+		`CREATE TABLE IF NOT EXISTS sidebar_sections (
+			team_id TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			layout TEXT NOT NULL,
+			PRIMARY KEY (team_id, user_id)
+		);`,
 		`CREATE TABLE IF NOT EXISTS channels (
 			team_id       TEXT NOT NULL,
 			id            TEXT NOT NULL,

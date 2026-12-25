@@ -31,13 +31,17 @@ import (
 const maxAroundMessages = 1000
 
 type workspaceRuntime struct {
-	creds     auth.WorkspaceCredentials
-	client    *slack.Client
-	stream    *slack.Stream
-	connected bool
-	authErr   string
-	ctx       context.Context // cancelled when these credentials are removed or replaced
-	cancel    context.CancelFunc
+	creds               auth.WorkspaceCredentials
+	client              *slack.Client
+	stream              *slack.Stream
+	connected           bool
+	sectionMu           sync.Mutex // Serialize Slack section reads and edits. Acquire before d.mu.
+	sectionUpdates      chan struct{}
+	sectionsFresh       bool
+	sectionsUnsupported bool
+	authErr             string
+	ctx                 context.Context // cancelled when these credentials are removed or replaced
+	cancel              context.CancelFunc
 }
 
 // retired reports whether the workspace's credentials were removed or replaced, in which case
@@ -355,10 +359,11 @@ func (d *Daemon) startWorkspace(parent context.Context, creds auth.WorkspaceCred
 	// Standard slack.com/api/ works across workspaces; TeamURL is kept as metadata.
 	cl := slack.NewClient(creds.TeamID, creds.Token, creds.Cookie)
 	rt := &workspaceRuntime{
-		creds:  creds,
-		client: cl,
-		ctx:    ctx,
-		cancel: cancel,
+		sectionUpdates: make(chan struct{}, 1),
+		creds:          creds,
+		client:         cl,
+		ctx:            ctx,
+		cancel:         cancel,
 	}
 	rt.stream = slack.NewStream(cl, func(ev slack.StreamEvent) {
 		if !rt.retired() {
@@ -381,6 +386,8 @@ func (d *Daemon) startWorkspace(parent context.Context, creds auth.WorkspaceCred
 		UserName: creds.UserName,
 	})
 
+	// Directory hydration can outlast the first sidebar reconciliation.
+	go d.watchSections(rt, time.Minute)
 	go func() {
 		d.syncWorkspace(ctx, rt)
 		rt.stream.Run(ctx)
@@ -419,6 +426,10 @@ func (d *Daemon) syncWorkspace(ctx context.Context, rt *workspaceRuntime) {
 		}
 		_ = d.store.UpsertChannels(boot.Channels)
 	}
+
+	// The sidebar can render as soon as conversations are cached. On large
+	// workspaces the user directory can take minutes to paginate.
+	_ = d.refreshSections(ctx, rt)
 
 	// Hydrate user directory (for DM display names and @mentions).
 	if users, err := rt.client.ListUsers(ctx); err == nil && len(users) > 0 {
@@ -518,6 +529,7 @@ func (d *Daemon) setAuthError(teamID, msg string) {
 	d.mu.Lock()
 	if rt, ok := d.workspaces[teamID]; ok {
 		rt.connected = false
+		rt.sectionsFresh = false
 		rt.authErr = msg
 	}
 	d.mu.Unlock()
@@ -534,14 +546,27 @@ func (d *Daemon) clearAuthError(teamID string) {
 
 func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 	switch ev.Type {
-	case "connected":
+	case "sections_changed":
+		d.mu.RLock()
+		if rt := d.workspaces[ev.TeamID]; rt != nil {
+			// One pending refresh covers any burst of membership changes.
+			select {
+			case rt.sectionUpdates <- struct{}{}:
+			default:
+			}
+		}
+		d.mu.RUnlock()
+	case "connected", "disconnected":
 		d.mu.Lock()
 		if rt, ok := d.workspaces[ev.TeamID]; ok {
-			rt.connected = true
-			rt.authErr = ""
+			rt.connected = ev.Type == "connected"
+			if rt.connected {
+				rt.authErr = ""
+			}
 		}
 		d.mu.Unlock()
-		d.rpcServer.Broadcast(rpc.Event{Type: "connected", TeamID: ev.TeamID})
+		d.rpcServer.Broadcast(rpc.Event{Type: ev.Type, TeamID: ev.TeamID})
+		d.rpcServer.Broadcast(rpc.Event{Type: "sections_changed", TeamID: ev.TeamID})
 
 	case "auth_error":
 		d.setAuthError(ev.TeamID, ev.Error)
@@ -891,6 +916,7 @@ var agentAllowedMethods = map[string]bool{
 	"inbox":            true,
 	"triage":           true,
 	"channels":         true,
+	"sections":         true,
 	"users":            true,
 	"emojis":           true,
 	"presence":         true,
@@ -1153,6 +1179,22 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		var p rpc.InboxParams
 		_ = json.Unmarshal(raw, &p)
 		return d.store.Inbox(p.TeamID, p.IncludeMuted)
+
+	case "section_edit":
+		var p rpc.SectionEditParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return d.editSection(ctx, p)
+
+	case "sections":
+		var p rpc.SectionsParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		return d.sectionLayouts(p.TeamID)
 
 	case "channels":
 		var p rpc.ChannelsParams
