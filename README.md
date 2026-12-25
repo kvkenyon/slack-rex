@@ -176,6 +176,30 @@ Open TUI sessions automatically reconnect when the daemon restarts (press `U` in
 
 ---
 
+## Manage sidebar sections
+
+Use `slack-rex status` to find a workspace ID and `slack-rex channels --team T1` to find conversation IDs. Replace the example IDs below with IDs from the same workspace. The list shows section IDs in order, member counts and conversation IDs. Slack may omit sort and filter preferences.
+
+```sh
+slack-rex sections --team T1 list
+slack-rex sections --team T1 create "On call" rocket
+slack-rex sections --team T1 rename S1 "This week"
+slack-rex sections --team T1 emoji S1 calendar
+slack-rex sections --team T1 emoji S1 ""
+slack-rex sections --team T1 sort S1 recent
+slack-rex sections --team T1 filter S1 unread
+slack-rex sections --team T1 reorder S2 S1 S3
+slack-rex sections --team T1 move S1 C1 C2
+slack-rex sections --team T1 move default C1
+slack-rex sections --team T1 delete S1 --confirm-count 1
+```
+
+Pass an empty string to clear an emoji. For `reorder`, include every listed section ID once. The daemon moves custom sections before other sections. It rejects orders that require editing a built-in section or moving directly to the end. Move conversations to Starred with its ID or back to their built-in homes with `default`. Only custom sections can be renamed, given an emoji or deleted. Check the current member count before deleting, including zero for an empty section. Members return to their built-in homes.
+
+For custom sections, choose a sort order (`alphabetical`, `recent` or `priority`) or a filter (`all`, `active`, `unread` or `mentions`). Each command changes only that preference for the selected section. If Slack uses a single filter for all sections, enable per-section filters in Slack first. Slack Rex leaves global preferences unchanged. Slack replaces the whole section preference map, so simultaneous edits from another client can be lost.
+
+The daemon can show cached layouts offline. Edits require a connection and print the refreshed layout on success. After an interrupted edit, check Slack before retrying. Manual reordering within a section remains unavailable.
+
 ## AI Integration (MCP Server, Agent Skill & In-TUI Copilot)
 
 ### 1. Built-in MCP Server (`slack-rex mcp`)
@@ -193,7 +217,21 @@ Connect **Claude Code, Antigravity, Codex, Cursor, or Claude Desktop** directly 
 }
 ```
 
-Exposed MCP tools: `slack_status`, `slack_inbox`, `slack_digest`, `slack_channels`, `slack_read`, `slack_search` (`hybrid`/`local`/`semantic`/`remote`), `slack_stage_draft`, `slack_list_drafts`, `slack_mark_read`, `slack_react` (plus opt-in `slack_send` with `--allow-send`), and resources `slack://inbox` and `slack://drafts`.
+Exposed MCP tools: `slack_status`, `slack_inbox`, `slack_digest`, `slack_channels`, `slack_read`, `slack_search` (`hybrid`/`local`/`semantic`/`remote`), `slack_stage_draft`, `slack_list_drafts`, `slack_mark_read`, `slack_sections`, and resources `slack://inbox` and `slack://drafts`.
+
+Use `slack_sections` to inspect section IDs and conversation IDs, optionally scoped to a `team_id`. Cached layouts remain available offline. To grant additional permissions, start MCP with one or both flags.
+
+| Command | Additional tools |
+| --- | --- |
+| `slack-rex mcp --allow-section-edits` | `slack_section_edit` |
+| `slack-rex mcp --allow-send` | `slack_send`, `slack_react` |
+| `slack-rex mcp --allow-section-edits --allow-send` | All three |
+
+Restart an older daemon after upgrading so it can serve the new restricted sockets. Agent Handoff (`SLACK_REX_AGENT=1`) disables both flags.
+
+For example, pass `{"team_id":"T1","action":"move","section_id":"S1","channel_ids":["C1","C2"]}` to `slack_section_edit` to move two conversations in one online workspace. Use an empty `section_id` to return them to their default home. You can also create sections, rename them, replace emoji and reorder sections. Before deleting a custom section, confirm the number of affected conversations with the user and provide that exact `confirm_count`, including zero. Starred cannot be renamed or deleted. To clear an emoji, use `"action":"update"` with `"emoji":""`.
+
+To change a custom section’s preferences, pass `{"team_id":"T1","action":"preferences","section_id":"S1","sort":"recent","filter":"unread"}` to `slack_section_edit`. Choose a sort order (`alphabetical`, `recent`, `priority`), a filter (`all`, `active`, `unread`, `mentions`) or both. Omitted settings stay unchanged. Enable per-section filters in Slack before changing a filter. Rex leaves global sidebar settings alone.
 
 ### 2. Agent Skill (`SKILL.md`)
 
@@ -250,7 +288,7 @@ Pick your preferred CLI (`auto` / `claude` / `codex` / `agy` / `opencode`) anyti
 
 - **Why doesn't this require Slack admin approval?** `slack-rex` uses your own browser/desktop session (`xoxc-` token + `d=xoxd-` cookie) directly against `slack.com`, exactly like your browser or Electron Slack — no third-party OAuth app, no proxy server, no telemetry.
 - **Where do my credentials live?** Exclusively in **macOS Keychain** (written via `security -i` stdin, never argv) with zero silent plaintext fallback. Custom `SLACK_REX_HOME` profiles use isolated Keychain service names unless `SLACK_REX_NO_KEYCHAIN=1` is explicitly set.
-- **How are AI agents kept from sending messages?** The daemon enforces read + local draft-staging policy on a separate `agent.sock` used by `slack-rex mcp` by default; `send`, `edit`, `delete`, `react`, `upload`, `config_set`, and `cloud_sync` are rejected in the daemon unless `--allow-send` is explicitly enabled. Everything staged over that socket is labelled an agent draft, and agents can't change drafts you wrote. Agent Handoff starts agents with `SLACK_REX_AGENT=1`, which holds the `slack-rex` CLI to the same limits. That guards against mistakes and malicious messages, but it isn't a sandbox: an agent with unrestricted shell access runs as you and could unset it, so keep your agent's own command approvals on.
+- **How are AI agents kept from sending messages?** MCP uses `agent.sock` by default. The daemon checks the allowed methods on each socket independently. Only `--allow-send` adds sending and reactions. Section edits require `--allow-section-edits`. All four modes protect your drafts and label staged drafts as agent drafts. Agent Handoff starts agents with `SLACK_REX_AGENT=1`, which holds the `slack-rex` CLI to the same limits. That guards against mistakes and malicious messages, but it isn't a sandbox: an agent with unrestricted shell access runs as you and could unset it, so keep your agent's own command approvals on.
 - **Does semantic search send messages to the cloud?** No — `auto` mode only uses local **Ollama**. Cloud embedding providers (`openai`, `gemini`) require explicit opt-in in Settings/config.
 - **How are terminal escape attacks & updates handled?** All untrusted Slack content is sanitized via `internal/termtext.Sanitize` before rendering, OSC 8 links are restricted to control-free `http`/`https`/`mailto`, attachment auto-open uses a safe preview allowlist, and both `install.sh` and `slack-rex update` verify SHA-256 checksums and a pinned Ed25519 release signature.
 - **Cloud snapshot sync:** Credentials stay in Keychain and are never synced, **but `cache-snapshot.db` stores cached Slack messages, DMs, and drafts in plaintext** in your chosen iCloud/Google Drive/custom folder.

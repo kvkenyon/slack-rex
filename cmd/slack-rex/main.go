@@ -70,6 +70,10 @@ func main() {
 		runStatus(paths, args)
 	case "inbox":
 		runInbox(paths, args)
+	case "sections":
+		if err := runSections(rpc.NewClient(paths.SocketPath).Call, os.Stdout, args); err != nil {
+			fatal(err)
+		}
 	case "channels":
 		runChannels(paths, args)
 	case "read":
@@ -141,6 +145,7 @@ Core:
   version       Print build version and commit
   tui           Launch the Bubble Tea Slack TUI (supports --channel / --thread pop-out mode)
   status        Show daemon health and connected workspaces
+  sections      List and manage sidebar sections (sections --help)
   sync          Trigger a workspace count/unread refresh
 
 Messaging & Triage (supports --json):
@@ -1366,8 +1371,13 @@ func runCloud(paths config.Paths, args []string) {
 
 func runMCP(paths config.Paths, args []string) {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	allowSend := fs.Bool("allow-send", false, "Expose slack_send/slack_react tools (disabled by default; connects to read/draft agent.sock)")
+	var opts mcp.Options
+	fs.BoolVar(&opts.AllowSend, "allow-send", false, "Expose slack_send and slack_react")
+	fs.BoolVar(&opts.AllowSectionEdits, "allow-section-edits", false, "Expose slack_section_edit")
 	_ = fs.Parse(args)
+	if agentMode() && (opts.AllowSend || opts.AllowSectionEdits) {
+		fatal(fmt.Errorf("%s restricts MCP to read and draft access", agentModeEnv))
+	}
 
 	// Ensure the local daemon is running (silently, never writing to stdout which carries MCP JSON-RPC).
 	ensureDaemonRunning(paths)
@@ -1375,13 +1385,8 @@ func runMCP(paths config.Paths, args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Enforce draft-by-default in the daemon itself: use the restricted agent.sock unless --allow-send is set.
-	sockPath := paths.AgentSocketPath
-	if *allowSend || sockPath == "" {
-		sockPath = paths.SocketPath
-	}
-	cl := rpc.NewClient(sockPath)
-	srv := mcp.NewServer(cl, mcp.Options{AllowSend: *allowSend})
+	cl := rpc.NewClient(paths.AgentSocket(opts))
+	srv := mcp.NewServer(cl, opts)
 	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "slack-rex mcp: %v\n", termtext.Sanitize(err.Error()))
 		os.Exit(1)

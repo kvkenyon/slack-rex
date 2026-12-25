@@ -57,13 +57,13 @@ type pendingMark struct {
 
 // Daemon owns all Slack workspace connections, SQLite cache, and the local RPC servers.
 type Daemon struct {
-	paths       config.Paths
-	cfg         config.Config
-	authStore   auth.Store
-	store       *store.Store
-	rpcServer   *rpc.Server
-	agentServer *rpc.Server
-	notifier    *notify.Notifier
+	paths        config.Paths
+	cfg          config.Config
+	authStore    auth.Store
+	store        *store.Store
+	rpcServer    *rpc.Server
+	agentServers []*rpc.Server
+	notifier     *notify.Notifier
 
 	mu            sync.RWMutex
 	workspaces    map[string]*workspaceRuntime
@@ -94,12 +94,12 @@ func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.
 		presence:     make(map[string]string),
 	}
 	d.rpcServer = rpc.NewServer(paths.SocketPath, d.handleRPC)
-	agentSock := paths.AgentSocketPath
-	if agentSock == "" && paths.SocketPath != "" {
-		agentSock = filepath.Join(filepath.Dir(paths.SocketPath), "agent.sock")
-	}
-	if agentSock != "" {
-		d.agentServer = rpc.NewServer(agentSock, d.handleAgentRPC)
+	for _, mode := range []config.AgentPermissions{
+		{}, {AllowSend: true}, {AllowSectionEdits: true}, {AllowSend: true, AllowSectionEdits: true},
+	} {
+		if path := paths.AgentSocket(mode); path != "" {
+			d.agentServers = append(d.agentServers, rpc.NewServer(path, d.agentHandler(mode)))
+		}
 	}
 	return d
 }
@@ -187,9 +187,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}()
 	}
 
-	if d.agentServer != nil {
+	for _, server := range d.agentServers {
 		go func() {
-			if err := d.agentServer.Serve(runCtx); err != nil && runCtx.Err() == nil {
+			if err := server.Serve(runCtx); err != nil && runCtx.Err() == nil {
 				log.Printf("daemon: agent socket server stopped: %v", err)
 			}
 		}()
@@ -934,9 +934,20 @@ var agentAllowedMethods = map[string]bool{
 	"mark_thread_read": true,
 }
 
+func (d *Daemon) agentHandler(mode config.AgentPermissions) rpc.Handler {
+	return func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+		canSend := mode.AllowSend && (method == "send" || method == "react")
+		canEdit := mode.AllowSectionEdits && method == "section_edit"
+		if canSend || canEdit {
+			return d.handleRPC(context.WithValue(ctx, agentCallKey{}, true), method, raw)
+		}
+		return d.handleAgentRPC(ctx, method, raw)
+	}
+}
+
 func (d *Daemon) handleAgentRPC(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	if !agentAllowedMethods[method] {
-		return nil, fmt.Errorf("method %q is not permitted on the read/draft agent socket; use draft_set or enable full access explicitly", method)
+		return nil, fmt.Errorf("method %q is not permitted on this agent socket", method)
 	}
 	if method == "draft_set" {
 		// The caller's word isn't enough: everything staged over this socket is an agent draft.
@@ -953,8 +964,15 @@ func (d *Daemon) handleAgentRPC(ctx context.Context, method string, raw json.Raw
 	return d.handleRPC(context.WithValue(ctx, agentCallKey{}, true), method, raw)
 }
 
-// agentCallKey marks a context as serving a request from agent.sock.
+// agentCallKey marks a context as serving a request from an agent socket.
 type agentCallKey struct{}
+
+func (d *Daemon) deleteCallerDraft(ctx context.Context, teamID, channelID, threadTS string) error {
+	if ctx.Value(agentCallKey{}) != nil {
+		return d.store.DeleteAgentDraft(teamID, channelID, threadTS)
+	}
+	return d.store.DeleteDraft(teamID, channelID, threadTS)
+}
 
 func resolveAllowedSyncDir(configured, requested, action string) (string, error) {
 	configured = strings.TrimSpace(configured)
@@ -1344,7 +1362,7 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if p.ThreadTS != "" && p.ThreadTS != msg.TS {
 			_ = d.store.BumpThreadReply(ch.TeamID, ch.ID, p.ThreadTS, msg.TS)
 		}
-		_ = d.store.DeleteDraft(ch.TeamID, ch.ID, p.ThreadTS)
+		_ = d.deleteCallerDraft(ctx, ch.TeamID, ch.ID, p.ThreadTS)
 		_ = d.store.MarkChannelRead(ch.TeamID, ch.ID, msg.TS)
 		d.scheduleMarkRead(ch.TeamID, ch.ID, msg.TS, false)
 		d.rpcServer.Broadcast(rpc.Event{Type: "message", TeamID: ch.TeamID, ChannelID: ch.ID, TS: msg.TS, Message: &msg})
@@ -1605,11 +1623,7 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			return nil, err
 		}
 
-		deleteDraft := d.store.DeleteDraft
-		if ctx.Value(agentCallKey{}) != nil {
-			deleteDraft = d.store.DeleteAgentDraft
-		}
-		if err := deleteDraft(ch.TeamID, ch.ID, p.ThreadTS); err != nil {
+		if err := d.deleteCallerDraft(ctx, ch.TeamID, ch.ID, p.ThreadTS); err != nil {
 			return nil, err
 		}
 		d.rpcServer.Broadcast(rpc.Event{Type: "draft_changed", TeamID: ch.TeamID, ChannelID: ch.ID})

@@ -205,6 +205,13 @@ func seedDemoWorkspace(st *store.Store) error {
 		return err
 	}
 
+	if err := st.ReplaceSections(demoTeamID, demoSelfID, []store.Section{
+		{ID: "S1", Type: "standard", Name: "Release crew", Emoji: "rocket", ChannelIDs: []string{"C01DEPLOY", "C01INCIDENTS"}, Sort: "alphabetical", Filter: "all"},
+		{ID: "S2", Type: "standard", Name: "Product studio", Emoji: "bulb", ChannelIDs: []string{"C01DESIGN", "C01ENG"}, Sort: "alphabetical", Filter: "all"},
+	}); err != nil {
+		return err
+	}
+
 	messages := []store.Message{
 		// #deployments — PR card + live inline latency chart + thread replies
 		{
@@ -371,6 +378,26 @@ func (s *Server) handleRPC(_ context.Context, method string, raw json.RawMessage
 			ZenUntil:  zenUntil,
 		}, nil
 
+	case "sections":
+		var p rpc.SectionsParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		layouts := map[string]rpc.SectionLayout{}
+		if p.TeamID == "" || p.TeamID == demoTeamID {
+			sections, err := s.store.Sections(demoTeamID, demoSelfID)
+			if err != nil {
+				return nil, err
+			}
+			layouts[demoTeamID] = rpc.SectionLayout{Editable: true, Sections: sections}
+		}
+		return layouts, nil
+	case "section_edit":
+		var p rpc.SectionEditParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.editSection(p)
 	case "workspaces":
 		return s.store.ListWorkspaces()
 

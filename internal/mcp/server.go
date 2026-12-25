@@ -2,12 +2,14 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
 
+	"github.com/kvkenyon/slack-rex/internal/config"
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/store"
 	"github.com/kvkenyon/slack-rex/internal/termtext"
@@ -20,9 +22,7 @@ type Caller interface {
 }
 
 // Options configures the stdio MCP server.
-type Options struct {
-	AllowSend bool // When false (default), slack_send is hidden and agents must use slack_stage_draft.
-}
+type Options = config.AgentPermissions
 
 // Server implements the Model Context Protocol (MCP) over stdio JSON-RPC 2.0.
 type Server struct {
@@ -228,6 +228,13 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 func (s *Server) tools() []toolDef {
 	defs := []toolDef{
 		{
+			Name:        "slack_sections",
+			Description: "List sidebar sections and conversation IDs by workspace. Offline layouts are cached. Editable indicates workspace availability, not agent permissions.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{
+				"team_id": map[string]any{"type": "string", "description": "Optional workspace team ID"},
+			}},
+		},
+		{
 			Name:        "slack_status",
 			Description: "Show slack-rex daemon status, connected workspaces, unread/mention counts, and version.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
@@ -333,6 +340,27 @@ func (s *Server) tools() []toolDef {
 		},
 	}
 
+	if s.opts.AllowSectionEdits {
+		defs = append(defs, toolDef{
+			Name:        "slack_section_edit",
+			Description: "Edit one online workspace. Use slack_sections first. Create requires name. Update a custom section by ID with name or emoji. Delete only after explicit confirmation of the current conversation count. Use preferences with a custom section ID and sort, filter or both. Omitted preferences stay unchanged.",
+			InputSchema: map[string]any{
+				"type": "object", "additionalProperties": false, "required": []string{"team_id", "action"},
+				"properties": map[string]any{
+					"team_id":       map[string]any{"type": "string"},
+					"action":        map[string]any{"type": "string", "enum": []string{"create", "update", "preferences", "move", "reorder", "delete"}},
+					"section_id":    map[string]any{"type": "string", "description": "Target ID. For move, an empty string returns conversations to their default home."},
+					"name":          map[string]any{"type": "string"},
+					"emoji":         map[string]any{"type": "string", "description": "Emoji name without colons. Use an empty string to clear it on update."},
+					"channel_ids":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "One or more conversation IDs for move"},
+					"order":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Complete sequence of section IDs for reorder"},
+					"sort":          map[string]any{"type": "string", "enum": []string{"alphabetical", "recent", "priority"}},
+					"filter":        map[string]any{"type": "string", "enum": []string{"all", "active", "unread", "mentions"}},
+					"confirm_count": map[string]any{"type": "integer", "minimum": 0, "description": "Required for delete, including zero"},
+				},
+			},
+		})
+	}
 	if s.opts.AllowSend {
 		defs = append(defs,
 			toolDef{
@@ -386,6 +414,57 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	}
 
 	switch name {
+	case "slack_sections":
+		var p rpc.SectionsParams
+		if err := json.Unmarshal(rawArgs, &p); err != nil {
+			return marshal(nil, err)
+		}
+		var layouts map[string]rpc.SectionLayout
+		err := s.caller.Call(ctx, "sections", p, &layouts)
+		return marshal(layouts, err)
+
+	case "slack_section_edit":
+		if !s.opts.AllowSectionEdits {
+			return "error: slack_section_edit requires --allow-section-edits", true
+		}
+		var args struct {
+			rpc.SectionEditParams
+			Target *string `json:"section_id"`
+		}
+		dec := json.NewDecoder(bytes.NewReader(rawArgs))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&args); err != nil {
+			return marshal(nil, err)
+		}
+		p := args.SectionEditParams
+		if args.Target != nil {
+			p.SectionID = *args.Target
+		}
+		hasPreferences := p.Sort != "" || p.Filter != ""
+		if p.Action != "preferences" && hasPreferences {
+			return "error: sort and filter require the preferences action", true
+		}
+		switch p.Action {
+		case "preferences":
+			if p.SectionID == "" || !hasPreferences {
+				return "error: preferences requires section_id and at least one of sort or filter", true
+			}
+		case "move":
+			if args.Target == nil {
+				return "error: specify section_id (empty string for default home)", true
+			}
+		case "delete":
+			if p.ConfirmCount == nil {
+				return "error: confirm_count is required for deletion", true
+			}
+		case "create", "update", "reorder":
+		default:
+			return "error: unsupported section action", true
+		}
+		var layout rpc.SectionLayout
+		err := s.caller.Call(ctx, "section_edit", p, &layout)
+		return marshal(layout, err)
+
 	case "slack_status":
 		var res rpc.StatusResult
 		return marshal(res, s.caller.Call(ctx, "status", nil, &res))
