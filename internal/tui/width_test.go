@@ -591,12 +591,12 @@ func TestSidebarPresenceAppsCollapsibleAndFuzzyFilter(t *testing.T) {
 	}
 
 	// Collapsing CHANNELS section hides its items and shows collapsed count.
-	m.toggleSidebarSection("CHANNELS")
+	clickSidebarLabel(t, m, "▾ CHANNELS")
 	plainCollapsed := ansi.Strip(m.View().Content)
 	if !strings.Contains(plainCollapsed, "▸ CHANNELS (2)") {
 		t.Fatalf("expected collapsed CHANNELS (2) header:\n%s", plainCollapsed)
 	}
-	m.toggleSidebarSection("CHANNELS")
+	clickSidebarLabel(t, m, "▸ CHANNELS")
 
 	// Neovim-style live sidebar filter ('/' in sidebar -> fuzzy match finds even stale conversations!).
 	m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})

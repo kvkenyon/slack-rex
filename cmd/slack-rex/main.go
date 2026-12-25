@@ -432,10 +432,11 @@ func runTUI(paths config.Paths, args []string) {
 	}
 
 	if err := tui.Run(tui.Options{
-		SocketPath: paths.SocketPath,
-		TeamID:     *team,
-		Channel:    *channel,
-		ThreadTS:   *threadTS,
+		SocketPath:   paths.SocketPath,
+		CollapsePath: filepath.Join(paths.DataDir, "sidebar-collapse.json"),
+		TeamID:       *team,
+		Channel:      *channel,
+		ThreadTS:     *threadTS,
 	}); err != nil {
 		fatal(err)
 	}

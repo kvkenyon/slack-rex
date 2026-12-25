@@ -14,6 +14,7 @@ type Section struct {
 	Emoji      string   `json:"emoji,omitempty"`
 	Sort       string   `json:"sort,omitempty"`
 	Filter     string   `json:"filter,omitempty"`
+	ShowMuted  bool     `json:"show_muted,omitempty"`
 	ChannelIDs []string `json:"channel_ids"`
 }
 
