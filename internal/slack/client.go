@@ -104,6 +104,14 @@ type apiBaseResponse struct {
 	Error string `json:"error"`
 }
 
+type apiError struct {
+	method, code string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("slack %s: %s", e.method, e.code)
+}
+
 func isAuthError(code string) bool {
 	switch code {
 	case "invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive", "ekm_access_denied":
@@ -113,9 +121,23 @@ func isAuthError(code string) bool {
 }
 
 // isRepeatable reports whether a method can safely be retried when we can't tell if Slack
-// already processed it. Repeating these would post a second message or file.
+// already processed it. Section edits can also overwrite newer changes on replay.
 func isRepeatable(method string) bool {
-	return method != "chat.postMessage" && method != "files.completeUploadExternal"
+	switch method {
+	case "chat.postMessage", "files.completeUploadExternal":
+		return false
+	}
+	return !isSectionWrite(method)
+}
+
+func isSectionWrite(method string) bool {
+	switch method {
+	case "users.prefs.set", "users.channelSections.create",
+		"users.channelSections.set", "users.channelSections.delete", "users.channelSections.channels.bulkUpdate",
+		"stars.add", "stars.remove":
+		return true
+	}
+	return false
 }
 
 // sendErr describes a failure whose outcome is unknown. For methods that must not be repeated it
@@ -162,6 +184,10 @@ func (c *Client) postForm(ctx context.Context, method string, params url.Values,
 		if err != nil {
 			return err
 		}
+		if !isRepeatable(method) {
+			// Prevent net/http from replaying the POST after a 307 or 308 redirect.
+			req.GetBody = nil
+		}
 		c.applyHeaders(req)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
 
@@ -187,6 +213,9 @@ func (c *Client) postForm(ctx context.Context, method string, params url.Values,
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
+			if isSectionWrite(method) {
+				return &apiError{method: method, code: "ratelimited"}
+			}
 			retryAfter := 2
 			if hdr := resp.Header.Get("Retry-After"); hdr != "" {
 				if n, err := strconv.Atoi(hdr); err == nil && n > 0 {
@@ -229,7 +258,7 @@ func (c *Client) postForm(ctx context.Context, method string, params url.Values,
 			if isAuthError(base.Error) {
 				return fmt.Errorf("%w (%s)", ErrAuthExpired, base.Error)
 			}
-			return fmt.Errorf("slack %s: %s", method, base.Error)
+			return &apiError{method: method, code: base.Error}
 		}
 		if dst != nil {
 			if err := json.Unmarshal(body, dst); err != nil {
