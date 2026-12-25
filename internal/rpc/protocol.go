@@ -246,3 +246,34 @@ type ZenResult struct {
 	Missed int   `json:"missed,omitempty"`
 	Urgent int   `json:"urgent,omitempty"`
 }
+
+// SectionsParams selects a workspace, or all active workspaces when empty.
+type SectionsParams struct {
+	TeamID string `json:"team_id,omitempty"`
+}
+
+// SectionLayout is a personal sidebar snapshot. Cached offline layouts are read-only.
+type SectionLayout struct {
+	Sections []store.Section `json:"sections"`
+	Editable bool            `json:"editable"`
+}
+
+// SectionEditParams targets one workspace. Move uses an empty section ID
+// for the default home. Reorder requires the full sequence of IDs.
+type SectionEditParams struct {
+	// SourceTeamID identifies the underlying conversation login in a combined sidebar.
+	SourceTeamID string   `json:"source_team_id,omitempty"`
+	Sort         string   `json:"sort,omitempty"`
+	Filter       string   `json:"filter,omitempty"`
+	TeamID       string   `json:"team_id"`
+	Action       string   `json:"action"`
+	SectionID    string   `json:"section_id,omitempty"`
+	Name         string   `json:"name,omitempty"`
+	Emoji        *string  `json:"emoji,omitempty"`
+	ChannelIDs   []string `json:"channel_ids,omitempty"`
+	Order        []string `json:"order,omitempty"`
+	ConfirmCount *int     `json:"confirm_count,omitempty"`
+
+	// Previewed reorders must still match the original sequence on refresh.
+	ExpectedOrder []string `json:"expected_order,omitempty"`
+}

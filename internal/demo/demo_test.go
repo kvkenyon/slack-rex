@@ -85,3 +85,41 @@ func TestDemoServerOfflineLifecycle(t *testing.T) {
 		t.Fatalf("expected demo temp dir %s to be removed on Close", dir)
 	}
 }
+
+func TestDemoSectionEdits(t *testing.T) {
+	srv, err := Start(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	cl := rpc.NewClient(srv.SocketPath())
+	read := func() rpc.SectionLayout {
+		t.Helper()
+		var layouts map[string]rpc.SectionLayout
+		if err := cl.Call(t.Context(), "sections", rpc.SectionsParams{}, &layouts); err != nil {
+			t.Fatal(err)
+		}
+		return layouts[demoTeamID]
+	}
+	l := read()
+	if !l.Editable || len(l.Sections) != 2 {
+		t.Fatal(l)
+	}
+	edit := func(p rpc.SectionEditParams) error {
+		p.TeamID = demoTeamID
+		return cl.Call(t.Context(), "section_edit", p, &l)
+	}
+	if err := edit(rpc.SectionEditParams{Action: "update", SectionID: "S1", Name: "Launch"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit(rpc.SectionEditParams{Action: "move", SectionID: "S2", ChannelIDs: []string{"C01DEPLOY"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit(rpc.SectionEditParams{Action: "move", SectionID: "S1", ChannelIDs: []string{"C01DEPLOY", "unknown"}}); err == nil {
+		t.Fatal("invalid move succeeded")
+	}
+	got := read().Sections
+	if got[0].Name != "Launch" || len(got[0].ChannelIDs) != 1 || len(got[1].ChannelIDs) != 3 || got[1].ChannelIDs[2] != "C01DEPLOY" {
+		t.Fatal(got)
+	}
+}

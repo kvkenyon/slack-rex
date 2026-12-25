@@ -8,6 +8,7 @@ Automated reviews should be **advisory (`COMMENT` only)** — flag real bugs, se
 - **Clean build & tests:** `gofmt -l .` empty, `go vet ./...` clean, `go test -race -count=1 ./...` passing, and `CGO_ENABLED=0` cross-compiles on `darwin` and `linux`.
 - **Offline tests only:** Unit tests must not require live Slack credentials, real Keychain items, or external network access. Use in-memory `http.RoundTripper` and `net.Pipe()`.
 - **No real secrets or private data:** Never commit real `xoxc-`/`xoxd-` tokens, workspace IDs, private channel names, or real Slack messages in fixtures or screenshots.
+- **Visual captures for major UI changes:** Significant TUI features or interaction changes should include a short video, GIF, or WebP capture demonstrating the new UI flow (recorded with `slack-rex --demo` or synthetic/redacted data).
 
 ## 2. Security Invariants
 - **Keychain & auth (`internal/auth`):**

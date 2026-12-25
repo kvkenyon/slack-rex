@@ -91,3 +91,19 @@ func TestPrintJSONSanitizesControlBytes(t *testing.T) {
 		t.Errorf("Clean = %q, want %q", got.Clean, "hello world")
 	}
 }
+
+func TestDesktopImportSummary(t *testing.T) {
+	for _, tc := range []struct {
+		checked, saved, failed int
+		want                   string
+	}{
+		{4, 1, 2, "workspaces saved: 1, duplicates: 1, failed checks: 2"},
+		{1, 1, 0, "workspaces saved: 1, duplicates: 0, failed checks: 0"},
+		{2, 0, 2, "workspaces saved: 0, duplicates: 0, failed checks: 2"},
+	} {
+		got := desktopImportSummary(tc.checked, tc.saved, tc.failed)
+		if !strings.Contains(got, tc.want) || !strings.Contains(got, "slack-rex auth --curl") {
+			t.Errorf("unexpected import summary %q", got)
+		}
+	}
+}

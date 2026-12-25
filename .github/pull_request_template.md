@@ -8,5 +8,5 @@
 - [ ] `go test -race -count=1 ./...` passes
 - [ ] No real tokens, workspace IDs, or private messages included in fixtures
 
-## Screenshots / Captures (if UI change)
-<!-- Paste a terminal screenshot or capture if applicable. -->
+## Screenshots / Video Captures (if UI change)
+<!-- For minor UI tweaks, paste a terminal screenshot. For significant UI/TUI features or interaction changes, attach a short video, GIF, or WebP capture showing the flow in action (recorded with `slack-rex --demo` or synthetic/redacted data — never real workspace messages or tokens). -->

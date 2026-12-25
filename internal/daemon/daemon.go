@@ -31,13 +31,17 @@ import (
 const maxAroundMessages = 1000
 
 type workspaceRuntime struct {
-	creds     auth.WorkspaceCredentials
-	client    *slack.Client
-	stream    *slack.Stream
-	connected bool
-	authErr   string
-	ctx       context.Context // cancelled when these credentials are removed or replaced
-	cancel    context.CancelFunc
+	creds               auth.WorkspaceCredentials
+	client              *slack.Client
+	stream              *slack.Stream
+	connected           bool
+	sectionMu           sync.Mutex // Serialize Slack section reads and edits. Acquire before d.mu.
+	sectionUpdates      chan struct{}
+	sectionsFresh       bool
+	sectionsUnsupported bool
+	authErr             string
+	ctx                 context.Context // cancelled when these credentials are removed or replaced
+	cancel              context.CancelFunc
 }
 
 // retired reports whether the workspace's credentials were removed or replaced, in which case
@@ -53,13 +57,13 @@ type pendingMark struct {
 
 // Daemon owns all Slack workspace connections, SQLite cache, and the local RPC servers.
 type Daemon struct {
-	paths       config.Paths
-	cfg         config.Config
-	authStore   auth.Store
-	store       *store.Store
-	rpcServer   *rpc.Server
-	agentServer *rpc.Server
-	notifier    *notify.Notifier
+	paths        config.Paths
+	cfg          config.Config
+	authStore    auth.Store
+	store        *store.Store
+	rpcServer    *rpc.Server
+	agentServers []*rpc.Server
+	notifier     *notify.Notifier
 
 	mu            sync.RWMutex
 	workspaces    map[string]*workspaceRuntime
@@ -90,12 +94,12 @@ func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.
 		presence:     make(map[string]string),
 	}
 	d.rpcServer = rpc.NewServer(paths.SocketPath, d.handleRPC)
-	agentSock := paths.AgentSocketPath
-	if agentSock == "" && paths.SocketPath != "" {
-		agentSock = filepath.Join(filepath.Dir(paths.SocketPath), "agent.sock")
-	}
-	if agentSock != "" {
-		d.agentServer = rpc.NewServer(agentSock, d.handleAgentRPC)
+	for _, mode := range []config.AgentPermissions{
+		{}, {AllowSend: true}, {AllowSectionEdits: true}, {AllowSend: true, AllowSectionEdits: true},
+	} {
+		if path := paths.AgentSocket(mode); path != "" {
+			d.agentServers = append(d.agentServers, rpc.NewServer(path, d.agentHandler(mode)))
+		}
 	}
 	return d
 }
@@ -183,9 +187,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}()
 	}
 
-	if d.agentServer != nil {
+	for _, server := range d.agentServers {
 		go func() {
-			if err := d.agentServer.Serve(runCtx); err != nil && runCtx.Err() == nil {
+			if err := server.Serve(runCtx); err != nil && runCtx.Err() == nil {
 				log.Printf("daemon: agent socket server stopped: %v", err)
 			}
 		}()
@@ -355,10 +359,11 @@ func (d *Daemon) startWorkspace(parent context.Context, creds auth.WorkspaceCred
 	// Standard slack.com/api/ works across workspaces; TeamURL is kept as metadata.
 	cl := slack.NewClient(creds.TeamID, creds.Token, creds.Cookie)
 	rt := &workspaceRuntime{
-		creds:  creds,
-		client: cl,
-		ctx:    ctx,
-		cancel: cancel,
+		sectionUpdates: make(chan struct{}, 1),
+		creds:          creds,
+		client:         cl,
+		ctx:            ctx,
+		cancel:         cancel,
 	}
 	rt.stream = slack.NewStream(cl, func(ev slack.StreamEvent) {
 		if !rt.retired() {
@@ -381,6 +386,8 @@ func (d *Daemon) startWorkspace(parent context.Context, creds auth.WorkspaceCred
 		UserName: creds.UserName,
 	})
 
+	// Directory hydration can outlast the first sidebar reconciliation.
+	go d.watchSections(rt, time.Minute)
 	go func() {
 		d.syncWorkspace(ctx, rt)
 		rt.stream.Run(ctx)
@@ -419,6 +426,10 @@ func (d *Daemon) syncWorkspace(ctx context.Context, rt *workspaceRuntime) {
 		}
 		_ = d.store.UpsertChannels(boot.Channels)
 	}
+
+	// The sidebar can render as soon as conversations are cached. On large
+	// workspaces the user directory can take minutes to paginate.
+	_ = d.refreshSections(ctx, rt)
 
 	// Hydrate user directory (for DM display names and @mentions).
 	if users, err := rt.client.ListUsers(ctx); err == nil && len(users) > 0 {
@@ -518,6 +529,7 @@ func (d *Daemon) setAuthError(teamID, msg string) {
 	d.mu.Lock()
 	if rt, ok := d.workspaces[teamID]; ok {
 		rt.connected = false
+		rt.sectionsFresh = false
 		rt.authErr = msg
 	}
 	d.mu.Unlock()
@@ -534,14 +546,27 @@ func (d *Daemon) clearAuthError(teamID string) {
 
 func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 	switch ev.Type {
-	case "connected":
+	case "sections_changed":
+		d.mu.RLock()
+		if rt := d.workspaces[ev.TeamID]; rt != nil {
+			// One pending refresh covers any burst of membership changes.
+			select {
+			case rt.sectionUpdates <- struct{}{}:
+			default:
+			}
+		}
+		d.mu.RUnlock()
+	case "connected", "disconnected":
 		d.mu.Lock()
 		if rt, ok := d.workspaces[ev.TeamID]; ok {
-			rt.connected = true
-			rt.authErr = ""
+			rt.connected = ev.Type == "connected"
+			if rt.connected {
+				rt.authErr = ""
+			}
 		}
 		d.mu.Unlock()
-		d.rpcServer.Broadcast(rpc.Event{Type: "connected", TeamID: ev.TeamID})
+		d.rpcServer.Broadcast(rpc.Event{Type: ev.Type, TeamID: ev.TeamID})
+		d.rpcServer.Broadcast(rpc.Event{Type: "sections_changed", TeamID: ev.TeamID})
 
 	case "auth_error":
 		d.setAuthError(ev.TeamID, ev.Error)
@@ -891,6 +916,7 @@ var agentAllowedMethods = map[string]bool{
 	"inbox":            true,
 	"triage":           true,
 	"channels":         true,
+	"sections":         true,
 	"users":            true,
 	"emojis":           true,
 	"presence":         true,
@@ -908,9 +934,20 @@ var agentAllowedMethods = map[string]bool{
 	"mark_thread_read": true,
 }
 
+func (d *Daemon) agentHandler(mode config.AgentPermissions) rpc.Handler {
+	return func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+		canSend := mode.AllowSend && (method == "send" || method == "react")
+		canEdit := mode.AllowSectionEdits && method == "section_edit"
+		if canSend || canEdit {
+			return d.handleRPC(context.WithValue(ctx, agentCallKey{}, true), method, raw)
+		}
+		return d.handleAgentRPC(ctx, method, raw)
+	}
+}
+
 func (d *Daemon) handleAgentRPC(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	if !agentAllowedMethods[method] {
-		return nil, fmt.Errorf("method %q is not permitted on the read/draft agent socket; use draft_set or enable full access explicitly", method)
+		return nil, fmt.Errorf("method %q is not permitted on this agent socket", method)
 	}
 	if method == "draft_set" {
 		// The caller's word isn't enough: everything staged over this socket is an agent draft.
@@ -927,8 +964,15 @@ func (d *Daemon) handleAgentRPC(ctx context.Context, method string, raw json.Raw
 	return d.handleRPC(context.WithValue(ctx, agentCallKey{}, true), method, raw)
 }
 
-// agentCallKey marks a context as serving a request from agent.sock.
+// agentCallKey marks a context as serving a request from an agent socket.
 type agentCallKey struct{}
+
+func (d *Daemon) deleteCallerDraft(ctx context.Context, teamID, channelID, threadTS string) error {
+	if ctx.Value(agentCallKey{}) != nil {
+		return d.store.DeleteAgentDraft(teamID, channelID, threadTS)
+	}
+	return d.store.DeleteDraft(teamID, channelID, threadTS)
+}
 
 func resolveAllowedSyncDir(configured, requested, action string) (string, error) {
 	configured = strings.TrimSpace(configured)
@@ -1154,6 +1198,22 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		_ = json.Unmarshal(raw, &p)
 		return d.store.Inbox(p.TeamID, p.IncludeMuted)
 
+	case "section_edit":
+		var p rpc.SectionEditParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return d.editSection(ctx, p)
+
+	case "sections":
+		var p rpc.SectionsParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		return d.sectionLayouts(p.TeamID)
+
 	case "channels":
 		var p rpc.ChannelsParams
 		_ = json.Unmarshal(raw, &p)
@@ -1302,7 +1362,7 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if p.ThreadTS != "" && p.ThreadTS != msg.TS {
 			_ = d.store.BumpThreadReply(ch.TeamID, ch.ID, p.ThreadTS, msg.TS)
 		}
-		_ = d.store.DeleteDraft(ch.TeamID, ch.ID, p.ThreadTS)
+		_ = d.deleteCallerDraft(ctx, ch.TeamID, ch.ID, p.ThreadTS)
 		_ = d.store.MarkChannelRead(ch.TeamID, ch.ID, msg.TS)
 		d.scheduleMarkRead(ch.TeamID, ch.ID, msg.TS, false)
 		d.rpcServer.Broadcast(rpc.Event{Type: "message", TeamID: ch.TeamID, ChannelID: ch.ID, TS: msg.TS, Message: &msg})
@@ -1563,11 +1623,7 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			return nil, err
 		}
 
-		deleteDraft := d.store.DeleteDraft
-		if ctx.Value(agentCallKey{}) != nil {
-			deleteDraft = d.store.DeleteAgentDraft
-		}
-		if err := deleteDraft(ch.TeamID, ch.ID, p.ThreadTS); err != nil {
+		if err := d.deleteCallerDraft(ctx, ch.TeamID, ch.ID, p.ThreadTS); err != nil {
 			return nil, err
 		}
 		d.rpcServer.Broadcast(rpc.Event{Type: "draft_changed", TeamID: ch.TeamID, ChannelID: ch.ID})

@@ -20,7 +20,7 @@ import (
 // StreamEvent represents a normalized real-time Slack event delivered by the WebSocket.
 type StreamEvent struct {
 	TeamID    string         `json:"team_id"`
-	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction_added | reaction_removed | marked | thread_marked | typing | presence_change | connected | auth_error
+	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction_added | reaction_removed | marked | thread_marked | typing | presence_change | connected | disconnected | sections_changed | auth_error
 	ChannelID string         `json:"channel_id,omitempty"`
 	TS        string         `json:"ts,omitempty"`
 	ThreadTS  string         `json:"thread_ts,omitempty"`
@@ -129,6 +129,9 @@ func (s *Stream) connectOnce(ctx context.Context) error {
 		}
 		s.writeMu.Unlock()
 		_ = conn.Close()
+		if ctx.Err() == nil {
+			s.emit(StreamEvent{TeamID: s.client.TeamID(), Type: "disconnected"})
+		}
 	}()
 
 	// Re-subscribe to presence updates on reconnect if we already have user IDs.
@@ -230,6 +233,7 @@ func (s *Stream) sendPresenceFrames(ids []string) {
 
 func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 	var envelope struct {
+		Name        string          `json:"name"`
 		Type        string          `json:"type"`
 		Subtype     string          `json:"subtype"`
 		Channel     string          `json:"channel"`
@@ -270,6 +274,15 @@ func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 
 	teamID := s.client.TeamID()
 	switch envelope.Type {
+	case "pref_change":
+		// Read the complete layout instead of applying partial preference payloads.
+		switch envelope.Name {
+		case "channel_sections", "channel_sort", "sidebar_behavior", "filter_dormant_channels":
+			s.emit(StreamEvent{TeamID: teamID, Type: "sections_changed"})
+		}
+	case "channel_section_upserted", "channel_section_deleted", "channel_sections_channels_upserted",
+		"channel_sections_channels_removed", "star_added", "star_removed":
+		s.emit(StreamEvent{TeamID: teamID, Type: "sections_changed"})
 	case "hello":
 		s.emit(StreamEvent{TeamID: teamID, Type: "connected"})
 		if s.onSync != nil {

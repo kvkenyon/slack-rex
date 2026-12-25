@@ -27,10 +27,11 @@ import (
 
 // Options configures how the TUI starts (full workspace vs. focused pop-out tab/float).
 type Options struct {
-	SocketPath string
-	TeamID     string
-	Channel    string // When set, starts in focused pop-out mode for this channel
-	ThreadTS   string // When set with Channel, focuses directly on this thread
+	CollapsePath string
+	SocketPath   string
+	TeamID       string
+	Channel      string // When set, starts in focused pop-out mode for this channel
+	ThreadTS     string // When set with Channel, focuses directly on this thread
 }
 
 type focusArea int
@@ -53,13 +54,16 @@ const (
 	modalHelp
 	modalConfirmDelete
 	modalConfirmQuit
+	modalSectionEditor
 	modalImagePreview
 	modalSettings
 	modalZen
+	modalMove
 )
 
-// sidebarRow is either a non-selectable section header or a selectable channel/thread entry.
+// sidebarRow is either a section header or a selectable channel/thread entry.
 type sidebarRow struct {
+	activity   sidebarActivity
 	section    string
 	sectionKey string
 	channel    *store.Channel
@@ -123,6 +127,7 @@ type (
 		status        rpc.StatusResult
 		cfg           config.Config
 		hasCfg        bool
+		sections      map[string]rpc.SectionLayout
 		channels      []store.Channel
 		users         []store.User
 		presence      map[string]string
@@ -273,8 +278,11 @@ type msgListCache struct {
 }
 
 type Model struct {
-	opts       Options
-	client     *rpc.Client
+	opts   Options
+	client interface {
+		Call(context.Context, string, any, any) error
+		Subscribe(context.Context) (<-chan rpc.Event, error)
+	}
 	styles     themeStyles
 	pendingESC bytes.Buffer // Zero-width OSC/Kitty APC sequences flushed atomically inside View()
 	tracker    *rex.StatusTracker
@@ -291,25 +299,32 @@ type Model struct {
 	unreadsOnly  bool
 	focus        focusArea
 	modal        modalKind
+	move         movePicker
+	moved        *store.Channel
 
-	workspaces        []rpc.WorkspaceStatus
-	activeTeam        string // "" means all workspaces
-	channels          []store.Channel
-	channelByID       map[string]store.Channel
-	userByID          map[string]store.User
-	presenceByUser    map[string]string
-	inbox             []store.InboxItem
-	unreadThreads     []store.UnreadThread
-	unreadThreadByKey map[string]store.UnreadThread
-	draftsByKey       map[string]store.Draft
-	collapsedSections map[string]bool
-	sidebarFilter     textinput.Model
-	sidebarFiltering  bool
+	workspaces           []rpc.WorkspaceStatus
+	sidebarAliases       map[string]string // secondary login -> sidebar layout owner
+	activeTeam           string            // "" means all workspaces
+	sections             map[string]rpc.SectionLayout
+	channels             []store.Channel
+	channelByID          map[string]store.Channel
+	userByID             map[string]store.User
+	presenceByUser       map[string]string
+	inbox                []store.InboxItem
+	unreadThreads        []store.UnreadThread
+	unreadThreadByKey    map[string]store.UnreadThread
+	draftsByKey          map[string]store.Draft
+	collapsedSections    map[string]bool
+	pendingSidebarReveal bool
+	revealActive         bool // Keep an explicitly opened conversation visible through section filters.
+	sidebarFilter        textinput.Model
+	sidebarFiltering     bool
 
 	sidebarRows          []sidebarRow
-	sidebarIdx           int // index into selectable channels in sidebarRows
-	sidebarScroll        int // first visible row index in sidebarRows
-	sidebarMaxRows       int // last rendered viewport row capacity for sidebarRows
+	sidebarHeader        string // focused header key, empty when a conversation or thread has focus
+	sidebarIdx           int    // index into selectable channels in sidebarRows
+	sidebarScroll        int    // first visible row index in sidebarRows
+	sidebarMaxRows       int    // last rendered viewport row capacity for sidebarRows
 	activeChan           *store.Channel
 	messages             []store.Message
 	msgIdx               int
@@ -341,6 +356,7 @@ type Model struct {
 	refreshedChans  map[string]bool
 
 	composer               textarea.Model
+	sectionEditor          sectionEditor
 	modalInput             textinput.Model
 	switcherIdx            int
 	searchRes              []store.Message
@@ -388,6 +404,7 @@ type Model struct {
 
 	statusLine         string
 	statusSeq          uint64
+	collapseErr        error
 	errLine            string
 	errSeq             uint64
 	typingNotice       string
@@ -502,7 +519,7 @@ func NewModel(opts Options) *Model {
 		unreadThreadByKey:  make(map[string]store.UnreadThread),
 		draftsByKey:        make(map[string]store.Draft),
 		unsent:             make(map[string]unsentMessage),
-		collapsedSections:  map[string]bool{"OLDER": true},
+		collapsedSections:  loadCollapsedSections(opts.CollapsePath),
 		sidebarFilter:      sf,
 		acDismissedAt:      -1,
 		composerWireMap:    make(map[string]string),
@@ -606,36 +623,40 @@ func (m *Model) windowTitle() string {
 }
 
 func (m *Model) loadBootstrapCmd(team string) tea.Cmd {
+	client, parent := m.client, m.ctx
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 		defer cancel()
 
 		var st rpc.StatusResult
-		if err := m.client.Call(ctx, "status", nil, &st); err != nil {
+		if err := client.Call(ctx, "status", nil, &st); err != nil {
 			return bootstrapMsg{teamID: team, err: err}
 		}
 		var chans []store.Channel
-		_ = m.client.Call(ctx, "channels", rpc.ChannelsParams{TeamID: team}, &chans)
+		_ = client.Call(ctx, "channels", rpc.ChannelsParams{TeamID: team}, &chans)
+		var sections map[string]rpc.SectionLayout
+		_ = client.Call(ctx, "sections", rpc.SectionsParams{TeamID: team}, &sections)
 		var users []store.User
-		_ = m.client.Call(ctx, "users", rpc.UsersParams{TeamID: team}, &users)
+		_ = client.Call(ctx, "users", rpc.UsersParams{TeamID: team}, &users)
 		var presence map[string]string
-		_ = m.client.Call(ctx, "presence", rpc.UsersParams{TeamID: team}, &presence)
+		_ = client.Call(ctx, "presence", rpc.UsersParams{TeamID: team}, &presence)
 		var emojis []store.CustomEmoji
-		_ = m.client.Call(ctx, "emojis", rpc.UsersParams{TeamID: team}, &emojis)
+		_ = client.Call(ctx, "emojis", rpc.UsersParams{TeamID: team}, &emojis)
 		var inbox []store.InboxItem
-		_ = m.client.Call(ctx, "inbox", rpc.InboxParams{TeamID: team}, &inbox)
+		_ = client.Call(ctx, "inbox", rpc.InboxParams{TeamID: team}, &inbox)
 		var unreadThreads []store.UnreadThread
-		_ = m.client.Call(ctx, "unread_threads", rpc.InboxParams{TeamID: team}, &unreadThreads)
+		_ = client.Call(ctx, "unread_threads", rpc.InboxParams{TeamID: team}, &unreadThreads)
 		var drafts []store.Draft
-		_ = m.client.Call(ctx, "draft_list", rpc.ChannelsParams{TeamID: team}, &drafts)
+		_ = client.Call(ctx, "draft_list", rpc.ChannelsParams{TeamID: team}, &drafts)
 		cfg := config.DefaultConfig()
-		hasCfg := m.client.Call(ctx, "config_get", nil, &cfg) == nil
+		hasCfg := client.Call(ctx, "config_get", nil, &cfg) == nil
 
 		return bootstrapMsg{
 			teamID:        team,
 			status:        st,
 			cfg:           cfg,
 			hasCfg:        hasCfg,
+			sections:      sections,
 			channels:      chans,
 			users:         users,
 			presence:      presence,
@@ -770,6 +791,14 @@ func (m *Model) openConversation(ch store.Channel, threadTS string) {
 	m.activeChan = &ch
 	m.threadOpen = threadTS != ""
 	m.threadTS = threadTS
+	if strings.TrimSpace(m.sidebarFilter.Value()) != "" {
+		// Search spans the full hierarchy, including read and muted destinations.
+		m.sidebarFilter.SetValue("")
+		m.sidebarFilter.Blur()
+		m.sidebarFiltering = false
+		m.unreadsOnly = false
+	}
+	m.revealSidebarDestination()
 	if m.threadOpen {
 		m.setFocus(focusThread)
 	} else {
@@ -876,15 +905,8 @@ func (m *Model) selectableSidebarCount() int {
 }
 
 func (m *Model) selectedSidebarRow() *sidebarRow {
-	cur := 0
-	for i := range m.sidebarRows {
-		if !m.sidebarRows[i].isSelectable() {
-			continue
-		}
-		if cur == m.sidebarIdx {
-			return &m.sidebarRows[i]
-		}
-		cur++
+	if i := m.sidebarCursorRow(); i >= 0 {
+		return &m.sidebarRows[i]
 	}
 	return nil
 }
@@ -898,15 +920,8 @@ func (m *Model) selectedSidebarChannel() *store.Channel {
 		return row.channel
 	}
 	if row.thread != nil {
-		if ch, ok := m.channelByID[row.thread.ChannelID]; ok {
-			return &ch
-		}
-		return &store.Channel{
-			TeamID:      row.thread.TeamID,
-			ID:          row.thread.ChannelID,
-			DisplayName: row.thread.ChannelName,
-			Kind:        row.thread.ChannelKind,
-		}
+		ch := m.threadParent(*row.thread)
+		return &ch
 	}
 	return nil
 }
@@ -949,18 +964,24 @@ func (m *Model) markThreadReadCmd(th store.UnreadThread) tea.Cmd {
 	})
 }
 
-func (m *Model) openUnreadThread(th store.UnreadThread) tea.Cmd {
-	ch, ok := m.channelByID[th.ChannelID]
-	if !ok {
-		ch = store.Channel{
-			TeamID:      th.TeamID,
-			ID:          th.ChannelID,
-			TeamName:    th.TeamName,
-			DisplayName: th.ChannelName,
-			Kind:        th.ChannelKind,
+// Shared conversations can have the same channel ID in several workspaces.
+func (m *Model) threadParent(th store.UnreadThread) store.Channel {
+	if ch, ok := m.channelByID[th.ChannelID]; ok {
+		if ch.TeamID == th.TeamID {
+			return ch
+		}
+		for _, c := range m.channels {
+			if c.TeamID == th.TeamID && c.ID == th.ChannelID {
+				return c
+			}
 		}
 	}
-	if m.activeChan == nil || m.activeChan.ID != ch.ID || !m.threadOpen || m.threadTS != th.ThreadTS {
+	return store.Channel{TeamID: th.TeamID, ID: th.ChannelID, TeamName: th.TeamName, DisplayName: th.ChannelName, Kind: th.ChannelKind}
+}
+
+func (m *Model) openUnreadThread(th store.UnreadThread) tea.Cmd {
+	ch := m.threadParent(th)
+	if !m.isActiveChannel(ch.TeamID, ch.ID) || !m.threadOpen || m.threadTS != th.ThreadTS {
 		m.pushNavHistory()
 		m.timelineScroll = -1
 		m.timelineManualScroll = false
@@ -984,12 +1005,16 @@ func (m *Model) activateSelectedSidebarRow() tea.Cmd {
 	if row == nil {
 		return nil
 	}
+	if row.section != "" {
+		m.toggleSidebarSection(row.sectionKey)
+		return nil
+	}
 	if row.thread != nil {
 		return m.openUnreadThread(*row.thread)
 	}
 	if row.channel != nil {
 		ch := *row.channel
-		if m.activeChan == nil || m.activeChan.ID != ch.ID {
+		if !m.isActiveChannel(ch.TeamID, ch.ID) {
 			m.pushNavHistory()
 			m.timelineScroll = -1
 			m.timelineManualScroll = false
@@ -1057,7 +1082,19 @@ func (m *Model) syncOSCStatus() {
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	model, cmd := m.update(msg)
+	// Navigation and manual collapse can both persist the sidebar layout.
+	if err := m.collapseErr; err != nil {
+		m.collapseErr = nil
+		cmd = tea.Batch(cmd, m.setError("Could not save sidebar preferences: "+err.Error()))
+	}
+	return model, cmd
+}
+
+func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case sectionEditedMsg:
+		return m, m.finishSectionEdit(msg)
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -1136,6 +1173,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.PasteMsg:
+		if m.modal == modalSectionEditor {
+			if m.sectionEditor.field == 0 || m.sectionEditor.field == 'd' || m.sectionEditor.options() != nil || m.sectionEditor.saving {
+				return m, nil
+			}
+			var cmd tea.Cmd
+			m.modalInput, cmd = m.modalInput.Update(msg)
+			return m, cmd
+		}
 		if files := DetectDroppedFiles(msg.Content); len(files) > 0 {
 			if m.triageMode {
 				return m, m.setError("Open the conversation (Enter) to attach files")
@@ -1157,6 +1202,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case moveResult:
+		return m, m.finishMove(msg)
 	case bootstrapMsg:
 		if msg.err != nil {
 			m.errLine = msg.err.Error()
@@ -1169,6 +1216,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		SetActiveEmojiTeam(m.activeTeam)
 		m.errLine = ""
 		m.workspaces = msg.status.Workspaces
+		m.sidebarAliases = nil
+		if m.activeTeam == "" && msg.teamID == "" {
+			m.sidebarAliases = msg.combineEnterpriseLogins()
+		}
 		m.daemonVersion = msg.status.Version
 		m.latestVersion = msg.status.LatestVersion
 		m.updateURL = msg.status.UpdateURL
@@ -1181,6 +1232,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cfgLoaded = true
 			}
 		}
+		m.sections = msg.sections
 		m.channels = msg.channels
 		m.channelByID = make(map[string]store.Channel, len(msg.channels))
 		for _, c := range msg.channels {
@@ -1212,7 +1264,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for _, d := range msg.drafts {
 			m.draftsByKey[d.TeamID+"/"+d.ChannelID+"/"+d.ThreadTS] = d
 		}
-		m.rebuildSidebarRows()
+		if m.pendingSidebarReveal && m.activeChan != nil && m.activeChan.TeamID == m.activeTeam {
+			m.revealSidebarDestination()
+		} else {
+			m.rebuildSidebarRows()
+		}
 		m.msgCacheRev++
 		m.syncOSCStatus()
 		if m.statusLine == "Connecting to slack-rex daemon…" || m.statusLine == "Reconnecting to slack-rex daemon…" {
@@ -1610,7 +1666,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					cmds = append(cmds, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, m.threadTS, true))
 				}
 			}
-		case "inbox_changed", "auth_error", "draft_changed", "update_available", "users_changed", "zen_changed":
+		case "sections_changed", "inbox_changed", "auth_error", "draft_changed", "update_available", "users_changed", "zen_changed":
 			cmds = append(cmds, m.loadBootstrapCmd(m.activeTeam))
 			if m.triageMode && ev.Type == "inbox_changed" {
 				cmds = append(cmds, m.loadTriageCmd())
@@ -1621,6 +1677,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					cmds = append(cmds, m.enterTriageMode())
 				} else if ev.ChannelID != "" {
 					m.exitTriageMode()
+					cmds = append(cmds, m.navigationWorkspaceCmd(ev.TeamID))
 					hit := store.Message{
 						TeamID:    ev.TeamID,
 						ChannelID: ev.ChannelID,
@@ -1698,6 +1755,10 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	if mouse.Button == tea.MouseWheelDown {
 		delta = 1
 	} else if mouse.Button != tea.MouseWheelUp {
+		return m, nil
+	}
+	if m.modal == modalMove {
+		m.move.step(delta)
 		return m, nil
 	}
 	if m.modal == modalSearch {
@@ -1800,6 +1861,21 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	mouse := msg.Mouse()
+	if mouse.Button == tea.MouseRight && m.modal == modalNone && !m.triageMode && mouse.X < m.sidebarWidth() {
+		if idx, ok := m.sidebarHitY[mouse.Y]; ok {
+			for _, row := range m.sidebarRows {
+				if row.isSelectable() {
+					if idx == 0 {
+						return m, m.openMove(row.channel, false)
+					}
+					idx--
+				}
+			}
+		}
+		if key, ok := m.sidebarSectionHits[mouse.Y]; ok {
+			return m, m.openSectionEditor(key)
+		}
+	}
 	if mouse.Button != tea.MouseLeft {
 		return m, nil
 	}
@@ -1842,6 +1918,7 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.setFocus(focusSidebar)
+			m.sidebarHeader = ""
 			m.sidebarFiltering = true
 			m.sidebarFilter.Focus()
 			return m, nil
@@ -1873,6 +1950,9 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if secKey, ok := m.sidebarSectionHits[mouse.Y]; ok {
+			if m.sidebarFiltering {
+				return m, nil
+			}
 			m.sidebarFiltering = false
 			m.sidebarFilter.Blur()
 			m.toggleSidebarSection(secKey)
@@ -1882,6 +1962,7 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		if idx, ok := m.sidebarHitY[mouse.Y]; ok {
 			m.sidebarFiltering = false
 			m.sidebarFilter.Blur()
+			m.sidebarHeader = ""
 			m.sidebarIdx = idx
 			if cmd := m.activateSelectedSidebarRow(); cmd != nil {
 				return m, cmd
@@ -1959,6 +2040,9 @@ func (m *Model) openThreadForMessage(sel store.Message) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
+	if m.modal == modalSectionEditor && m.sectionEditor.saving {
+		return m, nil
+	}
 	// Clicking outside the modal dismisses it.
 	if !m.modalBoxRect.contains(x, y) {
 		m.modal = modalNone
@@ -1967,6 +2051,22 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.modal {
+	case modalMove:
+		for _, hit := range m.modalItemHits {
+			if hit.contains(x, y) {
+				if m.move.selecting {
+					m.move.toggle(hit.idx)
+					return m, nil
+				}
+				return m, m.submitMove(hit.idx)
+			}
+		}
+	case modalSectionEditor:
+		for _, r := range m.modalItemHits {
+			if r.contains(x, y) {
+				return m.handleModalKey(tea.KeyPressMsg{Code: rune(r.idx)})
+			}
+		}
 	case modalHelp, modalImagePreview:
 		m.modal = modalNone
 		return m, nil
@@ -2010,7 +2110,7 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 				filtered := m.filteredChannels(m.modalInput.Value())
 				if r.idx >= 0 && r.idx < len(filtered) {
 					ch := filtered[r.idx]
-					if m.activeChan == nil || m.activeChan.ID != ch.ID {
+					if !m.isActiveChannel(ch.TeamID, ch.ID) {
 						m.pushNavHistory()
 					}
 					m.modal = modalNone
@@ -2146,6 +2246,9 @@ func (m *Model) loadDraftIntoComposer() {
 func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
+	if m.modal == modalSectionEditor && m.sectionEditor.saving && key != "ctrl+c" {
+		return m, nil
+	}
 	if key == "ctrl+c" {
 		if m.modal == modalConfirmQuit {
 			return m, tea.Quit
@@ -2279,6 +2382,14 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	// Navigation mode keys.
 	switch key {
+	case "s":
+		if m.focus == focusSidebar {
+			if i := m.sidebarCursorRow(); i >= 0 {
+				return m, m.openSectionEditor(m.sidebarRows[i].sectionKey)
+			}
+			return m, m.openSectionEditor("")
+		}
+		return m, nil
 	case "q":
 		m.modal = modalConfirmQuit
 		return m, nil
@@ -2326,6 +2437,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "/":
 		if m.focus == focusSidebar && !m.popoutMode {
+			m.sidebarHeader = ""
 			m.sidebarFiltering = true
 			m.sidebarFilter.Focus()
 			return m, nil
@@ -2334,6 +2446,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "F":
 		if m.sidebarShown && !m.popoutMode {
 			m.setFocus(focusSidebar)
+			m.sidebarHeader = ""
 			m.sidebarFiltering = true
 			m.sidebarFilter.Focus()
 		}
@@ -2383,6 +2496,9 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 	case "m":
 		if m.focus == focusSidebar {
+			if m.sidebarHeader != "" {
+				return m, nil
+			}
 			if row := m.selectedSidebarRow(); row != nil && row.thread != nil {
 				return m, m.markThreadReadCmd(*row.thread)
 			}
@@ -2479,21 +2595,18 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	switch m.focus {
 	case focusSidebar:
-		count := m.selectableSidebarCount()
 		switch key {
 		case "j", "down":
-			if m.sidebarIdx < count-1 {
-				m.sidebarIdx++
-			}
+			m.focusSidebarRow(m.sidebarCursorRow() + 1)
 		case "k", "up":
-			if m.sidebarIdx > 0 {
-				m.sidebarIdx--
-			}
+			m.focusSidebarRow(m.sidebarCursorRow() - 1)
 		case "g":
-			m.sidebarIdx = 0
+			m.focusSidebarRow(0)
 		case "G":
-			if count > 0 {
-				m.sidebarIdx = count - 1
+			m.focusSidebarRow(len(m.sidebarRows) - 1)
+		case "x", "X":
+			if row := m.selectedSidebarRow(); row != nil {
+				return m, m.openMove(row.channel, key == "X")
 			}
 		case "z", " ", "space":
 			m.toggleSidebarSection(m.selectedSidebarSectionKey())
@@ -2942,6 +3055,25 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.modal {
+	case modalMove:
+		switch key {
+		case "j", "down":
+			m.move.step(1)
+		case "k", "up":
+			m.move.step(-1)
+		case " ", "space":
+			if m.move.selecting {
+				m.move.toggle(m.move.index)
+			}
+		case "enter":
+			if m.move.selecting {
+				return m, m.chooseDestination()
+			}
+			return m, m.submitMove(m.move.index)
+		}
+		return m, nil
+	case modalSectionEditor:
+		return m, m.sectionEditorKey(msg)
 	case modalHelp:
 		if key == "?" || key == "q" || key == "enter" {
 			m.modal = modalNone
@@ -3026,7 +3158,7 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.modalInput.Blur()
 			if m.switcherIdx >= 0 && m.switcherIdx < len(filtered) {
 				ch := filtered[m.switcherIdx]
-				if m.activeChan == nil || m.activeChan.ID != ch.ID {
+				if !m.isActiveChannel(ch.TeamID, ch.ID) {
 					m.pushNavHistory()
 				}
 				m.openConversation(ch, "")
@@ -3328,17 +3460,26 @@ func (m *Model) pushNavHistory() {
 	m.navForward = nil
 }
 
+func (m *Model) navigationWorkspaceCmd(team string) tea.Cmd {
+	if m.activeTeam == "" || team == "" || m.activeTeam == team {
+		return nil
+	}
+	m.activeTeam = team
+	return m.loadBootstrapCmd(team)
+}
+
 func (m *Model) navigateToLocation(loc navLocation) tea.Cmd {
 	threadTS := ""
 	if loc.threadOpen {
 		threadTS = loc.threadTS
 	}
+	workspaceCmd := m.navigationWorkspaceCmd(loc.teamID)
 	m.openConversation(m.channelFor(loc.teamID, loc.channelID, loc.displayName), threadTS)
 	m.timelineScroll = -1
 	m.timelineManualScroll = false
 	m.threadScroll = -1
 	m.threadManualScroll = false
-	return m.loadMessagesCmd(loc.teamID, loc.channelID, false)
+	return tea.Batch(workspaceCmd, m.loadMessagesCmd(loc.teamID, loc.channelID, false))
 }
 
 func (m *Model) navigateBack() tea.Cmd {
@@ -4213,6 +4354,10 @@ func (m *Model) renderModal() string {
 	var relHits []clickRect
 
 	switch m.modal {
+	case modalMove:
+		content, relHits = m.renderMove()
+	case modalSectionEditor:
+		content, relHits = m.renderSectionEditor()
 	case modalHelp:
 		verLine := fmt.Sprintf("slack-rex %s", version.Version)
 		if m.daemonVersion != "" && m.daemonVersion != version.Version {
@@ -4224,7 +4369,9 @@ func (m *Model) renderModal() string {
 			"  Mouse          Click sidebar tabs/channels, messages (2x click = thread), composer, emojis",
 			"  u              Toggle sidebar: Unreads Only ↔ All Channels & DMs",
 			"  / (sidebar)/F  Neovim-style live sidebar filter (fuzzy match, Esc clears)",
+			"  s              Section actions in All (or right-click a sidebar header)",
 			"  z / Space      Collapse or expand sidebar section (or click section header)",
+			"  x / right-click Move a conversation to another section",
 			"  Ctrl+K         Quick switcher across all channels & DMs",
 			"  i / a          Focus message composer (Enter sends, Alt+Enter newline)",
 			"  Tab            Autocomplete @user, #channel, :emoji: (or cycle panes)",

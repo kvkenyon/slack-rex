@@ -265,6 +265,14 @@ func FilterEmojis(catalog []EmojiEntry, query string, limit int) []EmojiEntry {
 // LookupEmoji returns the Unicode emoji for a Slack shortcode (with optional skin-tone suffix),
 // or ":name:" if it's an unknown custom workspace emoji.
 func LookupEmoji(name string) string {
+	customAliasMu.RLock()
+	teamID := activeEmojiTeam
+	customAliasMu.RUnlock()
+	return LookupEmojiForTeam(teamID, name)
+}
+
+// LookupEmojiForTeam resolves a shortcode in the workspace that owns the row.
+func LookupEmojiForTeam(teamID, name string) string {
 	raw := strings.Trim(name, ":")
 	base := raw
 	tone := ""
@@ -278,13 +286,13 @@ func LookupEmoji(name string) string {
 		return u + tone
 	}
 	customAliasMu.RLock()
-	key := emojiTeamKey(activeEmojiTeam, lower)
+	key := emojiTeamKey(teamID, lower)
 	aliased, ok := customAliases[key]
-	if !ok && activeEmojiTeam != "" {
+	if !ok && teamID != "" {
 		aliased, ok = customAliases[emojiTeamKey("", lower)]
 	}
 	glyph, hasGlyph := customEmojiGlyphs[key]
-	if !hasGlyph && activeEmojiTeam != "" {
+	if !hasGlyph && teamID != "" {
 		glyph, hasGlyph = customEmojiGlyphs[emojiTeamKey("", lower)]
 	}
 	customAliasMu.RUnlock()

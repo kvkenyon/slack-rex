@@ -70,6 +70,10 @@ func main() {
 		runStatus(paths, args)
 	case "inbox":
 		runInbox(paths, args)
+	case "sections":
+		if err := runSections(rpc.NewClient(paths.SocketPath).Call, os.Stdout, args); err != nil {
+			fatal(err)
+		}
 	case "channels":
 		runChannels(paths, args)
 	case "read":
@@ -141,6 +145,7 @@ Core:
   version       Print build version and commit
   tui           Launch the Bubble Tea Slack TUI (supports --channel / --thread pop-out mode)
   status        Show daemon health and connected workspaces
+  sections      List and manage sidebar sections (sections --help)
   sync          Trigger a workspace count/unread refresh
 
 Messaging & Triage (supports --json):
@@ -187,6 +192,12 @@ func printJSON(v any) {
 	}
 }
 
+func desktopImportSummary(candidates, saved, failed int) string {
+	// A workspace can have several cached sessions, including expired ones.
+	return fmt.Sprintf("Desktop sessions checked: %d, workspaces saved: %d, duplicates: %d, failed checks: %d.\nIf a workspace is missing, run `slack-rex auth --curl` for that workspace.",
+		candidates, saved, candidates-saved-failed, failed)
+}
+
 func runAuth(paths config.Paths, args []string) {
 	fs := flag.NewFlagSet("auth", flag.ExitOnError)
 	tokenFlag := fs.String("token", "", "Slack xoxc-... token")
@@ -208,13 +219,17 @@ func runAuth(paths config.Paths, args []string) {
 			fatal(err)
 		}
 		saved := make(map[string]bool)
-		count := 0
+		failed := 0
 		for _, tok := range imp.Tokens {
 			cl := slack.NewClient("", tok, imp.Cookie)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			info, err := cl.AuthTest(ctx)
 			cancel()
-			if err != nil || info.TeamID == "" || saved[info.TeamID] {
+			if err != nil || info.TeamID == "" {
+				failed++
+				continue
+			}
+			if saved[info.TeamID] {
 				continue
 			}
 			saved[info.TeamID] = true
@@ -230,12 +245,12 @@ func runAuth(paths config.Paths, args []string) {
 			if err := authStore.Save(creds); err != nil {
 				fatal(err)
 			}
-			count++
 			fmt.Printf("Authenticated workspace %s (%s) as @%s (%s)\n",
 				termtext.Sanitize(creds.TeamName), termtext.Sanitize(creds.TeamID),
 				termtext.Sanitize(creds.UserName), termtext.Sanitize(creds.UserID))
 		}
-		if count > 0 {
+		fmt.Fprintln(os.Stderr, desktopImportSummary(len(imp.Tokens), len(saved), failed))
+		if len(saved) > 0 {
 			reloadDaemonAuth(paths)
 		} else {
 			fatal(fmt.Errorf("found %d token(s) in Slack app, but none passed Slack auth.test (try opening Slack once or using `slack-rex auth --curl`)", len(imp.Tokens)))
@@ -422,10 +437,11 @@ func runTUI(paths config.Paths, args []string) {
 	}
 
 	if err := tui.Run(tui.Options{
-		SocketPath: paths.SocketPath,
-		TeamID:     *team,
-		Channel:    *channel,
-		ThreadTS:   *threadTS,
+		SocketPath:   paths.SocketPath,
+		CollapsePath: filepath.Join(paths.DataDir, "sidebar-collapse.json"),
+		TeamID:       *team,
+		Channel:      *channel,
+		ThreadTS:     *threadTS,
 	}); err != nil {
 		fatal(err)
 	}
@@ -1355,8 +1371,13 @@ func runCloud(paths config.Paths, args []string) {
 
 func runMCP(paths config.Paths, args []string) {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	allowSend := fs.Bool("allow-send", false, "Expose slack_send/slack_react tools (disabled by default; connects to read/draft agent.sock)")
+	var opts mcp.Options
+	fs.BoolVar(&opts.AllowSend, "allow-send", false, "Expose slack_send and slack_react")
+	fs.BoolVar(&opts.AllowSectionEdits, "allow-section-edits", false, "Expose slack_section_edit")
 	_ = fs.Parse(args)
+	if agentMode() && (opts.AllowSend || opts.AllowSectionEdits) {
+		fatal(fmt.Errorf("%s restricts MCP to read and draft access", agentModeEnv))
+	}
 
 	// Ensure the local daemon is running (silently, never writing to stdout which carries MCP JSON-RPC).
 	ensureDaemonRunning(paths)
@@ -1364,13 +1385,8 @@ func runMCP(paths config.Paths, args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Enforce draft-by-default in the daemon itself: use the restricted agent.sock unless --allow-send is set.
-	sockPath := paths.AgentSocketPath
-	if *allowSend || sockPath == "" {
-		sockPath = paths.SocketPath
-	}
-	cl := rpc.NewClient(sockPath)
-	srv := mcp.NewServer(cl, mcp.Options{AllowSend: *allowSend})
+	cl := rpc.NewClient(paths.AgentSocket(opts))
+	srv := mcp.NewServer(cl, opts)
 	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "slack-rex mcp: %v\n", termtext.Sanitize(err.Error()))
 		os.Exit(1)

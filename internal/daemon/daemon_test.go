@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -14,6 +15,15 @@ import (
 	"github.com/kvkenyon/slack-rex/internal/slack"
 	"github.com/kvkenyon/slack-rex/internal/store"
 )
+
+func TestMain(m *testing.M) {
+	// Test daemons use real asynchronous notifiers. Keep delivery disabled
+	// for the whole process, even after an individual test finishes.
+	if err := os.Setenv("SLACK_REX_NO_DESKTOP_NOTIFY", "1"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
 
 type mockRT struct{ h http.Handler }
 
