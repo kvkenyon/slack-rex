@@ -154,7 +154,7 @@ func (m *Model) revealSidebarDestination() {
 	if m.popoutMode || m.activeChan == nil {
 		return
 	}
-
+	m.moved = nil
 	m.revealActive = true
 	m.buildSidebarRows(true)
 	i := m.destinationRow()
@@ -201,7 +201,7 @@ func (m *Model) destinationRow() int {
 }
 
 func (m *Model) revealedChannel(c store.Channel) bool {
-	return m.revealActive && m.isActiveChannel(c.TeamID, c.ID)
+	return (m.moved != nil && m.moved.TeamID == c.TeamID && m.moved.ID == c.ID) || m.revealActive && m.isActiveChannel(c.TeamID, c.ID)
 }
 
 // rebuildSidebarRows builds an agnostic Unreads feed (channels, DMs, and threads unified by recency)
@@ -1063,8 +1063,4 @@ func (m *Model) sidebarChannelPresentation(c store.Channel, isActive bool) (pref
 		}
 		return "  ", "  ", label
 	}
-}
-
-func sectionLabel(text string) string {
-	return strings.Join(strings.Fields(sanitizeTerminalText(text)), " ")
 }

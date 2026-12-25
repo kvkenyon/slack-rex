@@ -135,8 +135,13 @@ Open TUI sessions automatically reconnect when the daemon restarts (press `U` in
 | Input | Action |
 |---|---|
 | **Mouse** | Click sidebar/messages (`2×` click = thread), drag text to **copy on select**, wheel scrolls pane under pointer |
+| `s` | In **All**, focus the sidebar and press `s` or right-click a header. Check the workspace, then choose `n` to create a section. On a custom section, use `r` to rename or `e` to set a Slack emoji name. Enter saves and Esc cancels. Editing requires a connection. Leave the emoji field blank to clear it. In the section menu, press `s` to sort or `f` to filter, then select an option. |
+| `k` / `j` in the section menu | Preview moving a custom section up or down. Repeat to adjust its position, then press Enter to save the final order or Esc to cancel. |
+| `d` in the section menu | Review the conversation count, including hidden members. Press `y` to delete the custom section or Esc to cancel. Conversations return to their default sections. |
 | `u` | Toggle sidebar: **Unreads Only** ↔ **All Channels & DMs** |
 | `Ctrl+K` | Quick Switcher across all workspaces, channels & DMs |
+| `X` on a conversation | Move several conversations in its workspace. Use ↑/↓ and Space or click to toggle selections. Press Enter to review the count and workspace, then Enter or click a destination to move. Esc cancels. After a partial move, check the reported IDs and retry only those conversations. |
+| `x` or right-click a conversation | Move within its workspace. Select a custom section, Starred or the default home with ↑/↓ and Enter, or click a destination. Esc cancels. A confirmed move clears the sidebar filter and reveals the conversation in All. |
 | `j` / `k` / `h` / `l` | Navigate messages & panes (`g` top, `G` bottom, `h`/`l` between sidebar, timeline & thread) |
 | `b` / `B` (`Alt+←`/`→`) | Navigate **Back** / **Forward** across channel & search history |
 | `y` / `Y` | **Yank (copy)** message text (`y`) or link/quote (`Y`) via OSC 52 + clipboard |

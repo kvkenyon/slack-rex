@@ -54,9 +54,11 @@ const (
 	modalHelp
 	modalConfirmDelete
 	modalConfirmQuit
+	modalSectionEditor
 	modalImagePreview
 	modalSettings
 	modalZen
+	modalMove
 )
 
 // sidebarRow is either a section header or a selectable channel/thread entry.
@@ -297,6 +299,8 @@ type Model struct {
 	unreadsOnly  bool
 	focus        focusArea
 	modal        modalKind
+	move         movePicker
+	moved        *store.Channel
 
 	workspaces           []rpc.WorkspaceStatus
 	sidebarAliases       map[string]string // secondary login -> sidebar layout owner
@@ -352,6 +356,7 @@ type Model struct {
 	refreshedChans  map[string]bool
 
 	composer               textarea.Model
+	sectionEditor          sectionEditor
 	modalInput             textinput.Model
 	switcherIdx            int
 	searchRes              []store.Message
@@ -1088,6 +1093,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case sectionEditedMsg:
+		return m, m.finishSectionEdit(msg)
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -1166,6 +1173,14 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.PasteMsg:
+		if m.modal == modalSectionEditor {
+			if m.sectionEditor.field == 0 || m.sectionEditor.field == 'd' || m.sectionEditor.options() != nil || m.sectionEditor.saving {
+				return m, nil
+			}
+			var cmd tea.Cmd
+			m.modalInput, cmd = m.modalInput.Update(msg)
+			return m, cmd
+		}
 		if files := DetectDroppedFiles(msg.Content); len(files) > 0 {
 			if m.triageMode {
 				return m, m.setError("Open the conversation (Enter) to attach files")
@@ -1187,6 +1202,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case moveResult:
+		return m, m.finishMove(msg)
 	case bootstrapMsg:
 		if msg.err != nil {
 			m.errLine = msg.err.Error()
@@ -1740,6 +1757,10 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	} else if mouse.Button != tea.MouseWheelUp {
 		return m, nil
 	}
+	if m.modal == modalMove {
+		m.move.step(delta)
+		return m, nil
+	}
 	if m.modal == modalSearch {
 		next := m.searchIdx + delta
 		if next < 0 {
@@ -1840,6 +1861,21 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	mouse := msg.Mouse()
+	if mouse.Button == tea.MouseRight && m.modal == modalNone && !m.triageMode && mouse.X < m.sidebarWidth() {
+		if idx, ok := m.sidebarHitY[mouse.Y]; ok {
+			for _, row := range m.sidebarRows {
+				if row.isSelectable() {
+					if idx == 0 {
+						return m, m.openMove(row.channel, false)
+					}
+					idx--
+				}
+			}
+		}
+		if key, ok := m.sidebarSectionHits[mouse.Y]; ok {
+			return m, m.openSectionEditor(key)
+		}
+	}
 	if mouse.Button != tea.MouseLeft {
 		return m, nil
 	}
@@ -2004,6 +2040,9 @@ func (m *Model) openThreadForMessage(sel store.Message) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
+	if m.modal == modalSectionEditor && m.sectionEditor.saving {
+		return m, nil
+	}
 	// Clicking outside the modal dismisses it.
 	if !m.modalBoxRect.contains(x, y) {
 		m.modal = modalNone
@@ -2012,6 +2051,22 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.modal {
+	case modalMove:
+		for _, hit := range m.modalItemHits {
+			if hit.contains(x, y) {
+				if m.move.selecting {
+					m.move.toggle(hit.idx)
+					return m, nil
+				}
+				return m, m.submitMove(hit.idx)
+			}
+		}
+	case modalSectionEditor:
+		for _, r := range m.modalItemHits {
+			if r.contains(x, y) {
+				return m.handleModalKey(tea.KeyPressMsg{Code: rune(r.idx)})
+			}
+		}
 	case modalHelp, modalImagePreview:
 		m.modal = modalNone
 		return m, nil
@@ -2191,6 +2246,9 @@ func (m *Model) loadDraftIntoComposer() {
 func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 
+	if m.modal == modalSectionEditor && m.sectionEditor.saving && key != "ctrl+c" {
+		return m, nil
+	}
 	if key == "ctrl+c" {
 		if m.modal == modalConfirmQuit {
 			return m, tea.Quit
@@ -2324,6 +2382,14 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	// Navigation mode keys.
 	switch key {
+	case "s":
+		if m.focus == focusSidebar {
+			if i := m.sidebarCursorRow(); i >= 0 {
+				return m, m.openSectionEditor(m.sidebarRows[i].sectionKey)
+			}
+			return m, m.openSectionEditor("")
+		}
+		return m, nil
 	case "q":
 		m.modal = modalConfirmQuit
 		return m, nil
@@ -2538,6 +2604,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.focusSidebarRow(0)
 		case "G":
 			m.focusSidebarRow(len(m.sidebarRows) - 1)
+		case "x", "X":
+			if row := m.selectedSidebarRow(); row != nil {
+				return m, m.openMove(row.channel, key == "X")
+			}
 		case "z", " ", "space":
 			m.toggleSidebarSection(m.selectedSidebarSectionKey())
 		case "enter", "l", "right":
@@ -2985,6 +3055,25 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.modal {
+	case modalMove:
+		switch key {
+		case "j", "down":
+			m.move.step(1)
+		case "k", "up":
+			m.move.step(-1)
+		case " ", "space":
+			if m.move.selecting {
+				m.move.toggle(m.move.index)
+			}
+		case "enter":
+			if m.move.selecting {
+				return m, m.chooseDestination()
+			}
+			return m, m.submitMove(m.move.index)
+		}
+		return m, nil
+	case modalSectionEditor:
+		return m, m.sectionEditorKey(msg)
 	case modalHelp:
 		if key == "?" || key == "q" || key == "enter" {
 			m.modal = modalNone
@@ -4265,6 +4354,10 @@ func (m *Model) renderModal() string {
 	var relHits []clickRect
 
 	switch m.modal {
+	case modalMove:
+		content, relHits = m.renderMove()
+	case modalSectionEditor:
+		content, relHits = m.renderSectionEditor()
 	case modalHelp:
 		verLine := fmt.Sprintf("slack-rex %s", version.Version)
 		if m.daemonVersion != "" && m.daemonVersion != version.Version {
@@ -4276,7 +4369,9 @@ func (m *Model) renderModal() string {
 			"  Mouse          Click sidebar tabs/channels, messages (2x click = thread), composer, emojis",
 			"  u              Toggle sidebar: Unreads Only ↔ All Channels & DMs",
 			"  / (sidebar)/F  Neovim-style live sidebar filter (fuzzy match, Esc clears)",
+			"  s              Section actions in All (or right-click a sidebar header)",
 			"  z / Space      Collapse or expand sidebar section (or click section header)",
+			"  x / right-click Move a conversation to another section",
 			"  Ctrl+K         Quick switcher across all channels & DMs",
 			"  i / a          Focus message composer (Enter sends, Alt+Enter newline)",
 			"  Tab            Autocomplete @user, #channel, :emoji: (or cycle panes)",
