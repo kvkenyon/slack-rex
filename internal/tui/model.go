@@ -363,6 +363,7 @@ type Model struct {
 	refreshedChans  map[string]bool
 
 	composer               textarea.Model
+	vim                    vimComposer
 	sectionEditor          sectionEditor
 	modalInput             textinput.Model
 	switcherIdx            int
@@ -1213,6 +1214,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		if m.focus == focusComposer && m.modal == modalNone {
+			if m.vim.normal {
+				m.vim.remember(m.vimSnapshot())
+				m.vim.visual, m.vim.pending = false, ""
+			}
 			var cmd tea.Cmd
 			m.composer, cmd = m.composer.Update(msg)
 			return m, cmd
@@ -2227,6 +2232,13 @@ func (m *Model) confirmEmojiSelection() (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) setFocus(f focusArea) {
+	if m.vim.enabled && (f != focusComposer || m.focus != focusComposer) {
+		m.composer.ClearSelection()
+		m.vim = vimComposer{enabled: true}
+		if f == focusComposer {
+			m.vim.insertStart = m.vimSnapshot()
+		}
+	}
 	m.focus = f
 	if f == focusComposer {
 		m.composer.Focus()
@@ -2363,6 +2375,12 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.acceptComposerAutocomplete()
 				return m, nil
 			}
+		}
+		if m.vim.enabled && m.vimKey(key) {
+			// Reposition the viewport after direct cursor and selection changes.
+			var cmd tea.Cmd
+			m.composer, cmd = m.composer.Update(tea.KeyPressMsg{})
+			return m, cmd
 		}
 		switch key {
 		case "esc":
@@ -4325,15 +4343,19 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 	hasContent := strings.TrimSpace(val) != "" || len(m.pendingFiles) > 0
 	isFocused := m.focus == focusComposer
 
+	sendHint, saveHint, draftHint := "Enter sends", "Enter saves", "press Enter to send"
+	if isFocused && m.vim.normal {
+		sendHint, saveHint, draftHint = "i then Enter sends", "i then Enter saves", "i then Enter to send"
+	}
 	var banner string
 	if len(m.pendingFiles) > 0 {
 		names := make([]string, 0, len(m.pendingFiles))
 		for _, fp := range m.pendingFiles {
 			names = append(names, filepath.Base(fp))
 		}
-		banner = m.styles.draftBanner.Render("📎 "+strings.Join(names, ", ")+" — Enter sends · Esc cancels") + "\n"
+		banner = m.styles.draftBanner.Render("📎 "+strings.Join(names, ", ")+" — "+sendHint+" · Esc cancels") + "\n"
 	} else if m.editingTS != "" {
-		banner = m.styles.draftBanner.Render("✏️ Editing message — Enter saves · Esc cancels") + "\n"
+		banner = m.styles.draftBanner.Render("✏️ Editing message — "+saveHint+" · Esc cancels") + "\n"
 	} else if !m.acActive && m.composerEmojiHint() != "" {
 		banner = m.styles.subtle.Render(ansi.Truncate(m.composerEmojiHint(), innerW, "…")) + "\n"
 	} else if m.activeChan != nil {
@@ -4342,7 +4364,7 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 			tts = m.threadTS
 		}
 		if d, ok := m.draftsByKey[m.activeChan.TeamID+"/"+m.activeChan.ID+"/"+tts]; ok && d.Source == "agent" {
-			banner = m.styles.draftBanner.Render("🤖 Agent draft — review & press Enter to send") + "\n"
+			banner = m.styles.draftBanner.Render("🤖 Agent draft — review & "+draftHint) + "\n"
 		}
 	}
 
@@ -4383,6 +4405,9 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 	toolbar := rightAction
 	if gap >= 2 {
 		toolbar = leftHints + strings.Repeat(" ", gap) + rightAction
+	}
+	if isFocused && m.vim.enabled {
+		toolbar = m.styles.subtle.Render(m.vim.hint())
 	}
 	toolbar = ansi.Truncate(toolbar, innerW, "…")
 
@@ -4675,6 +4700,7 @@ func (m *Model) renderModal() string {
 // Run launches the Bubble Tea v2 program (Ultraviolet double-buffered framebuffer + DEC 2026 sync).
 func Run(opts Options) error {
 	m := NewModel(opts)
+	m.vim.enabled = os.Getenv("SLACK_REX_VIM") == "1"
 	defer m.Close()
 	p := tea.NewProgram(m)
 	_, err := p.Run()

@@ -166,6 +166,27 @@ Open TUI sessions automatically reconnect when the daemon restarts (press `U` in
 | `[` / `w` / `r` / `U` | Toggle sidebar (`[`) · Cycle workspace (`w`) · Refresh (`r`) · Live update (`U`) |
 | `?` / `q` | Help modal (`?`) · Quit with confirmation dialog (`q`) |
 
+### Optional Vim editing in the composer
+
+Try `SLACK_REX_VIM=1 slack-rex --demo` or set `SLACK_REX_VIM=1` when launching
+the TUI. This works in channel and thread drafts without an external editor.
+
+Press `i` to write. The toolbar shows **INSERT**, **NORMAL** or **VISUAL**.
+`Esc` dismisses autocomplete first, then moves from Insert to Normal.
+In Normal, `Esc` cancels a pending command or leaves the composer.
+Only Insert mode submits with `Enter`. `Alt+Enter` inserts a newline.
+
+| Keys | Action |
+| --- | --- |
+| `h j k l`, `w b e`, `0 ^ $`, `gg G` | Move by character, word, line or buffer. Words are separated by whitespace. |
+| `i a I A`, `o O` | Insert, append, or open a line below or above |
+| `x dw diw dd D`, `cw ciw cc C` | Delete or change text |
+| `v` then `h j k l` | Select text. `y` copies, `d` deletes, `c` changes, `Esc` returns to Normal. |
+| `yy`, `p P`, `u`, `Ctrl+R` | Copy a line, paste after or before, undo, redo |
+
+The draft's undo history and private yank register clear when you leave the
+composer. `Ctrl+E` still opens `$EDITOR`.
+
 ### Global Rex Shortcuts (from *any* Rex pane)
 
 | Shortcut | Action |
