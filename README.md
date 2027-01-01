@@ -193,25 +193,37 @@ Set `SLACK_REX_COPY_KEY` to choose a shortcut. It has **no default**. Use
 `f1`–`f12`, `ctrl+` or `alt+` followed by a letter (except `ctrl+c`), with
 an optional second letter separated by a space. Pick an unused shortcut:
 it takes precedence over other bindings in the timeline and composer.
-For example, try either of these with `nvim` on your `PATH`:
+For example, try either of these:
 
 ```sh
 SLACK_REX_COPY_KEY=f6 slack-rex --demo
 SLACK_REX_COPY_KEY='ctrl+g y' SLACK_REX_VIM=1 slack-rex --demo
 ```
 
-The shortcut opens the loaded conversation or thread in a read-only Neovim
-buffer at the selected message. It uses clean settings, without plugins,
-modelines, swap files or persistent history. Slack resumes when you exit.
+The shortcut puts a cursor on the selected message in the timeline or
+thread. The pane holds a snapshot while you select text. Your draft stays
+in place. Copy mode runs entirely inside the TUI.
 
-- Search with `/`, select with `v`, `V` or `Ctrl+V`, then `y` or `Enter` to
-  copy and return. Press `q` in Normal mode to cancel.
+- Move with `h j k l`, `w b e`, `0 ^ $`, `gg` or `G`. Use `/` and Enter to
+  find literal text, then `n` or `N` for the next or previous match.
+- Select characters, lines or a block with `v`, `V` or `Ctrl+V`. Press `o`
+  to swap ends, `Esc` to clear the selection or `q` to leave copy mode.
+  `y` or `Enter` copies the selection and returns to your draft.
 - Use `yi(`, `yip`, `yt:` or `3yy` directly. In pipe-delimited tables with
   outer pipes, `yit` copies the cell and `yat` copies the row as TSV.
 - Ordinary yanks go to the clipboard. With `SLACK_REX_VIM=1`, you can also
   paste with `p` in the composer's Normal mode. `"ayi(` saves to register
   `a` without changing the clipboard, `"Ayi(` appends, and `"ap` pastes.
   Transcript registers clear when you change conversations or threads.
+
+To ask an external program about a selection, set `SLACK_REX_COPY_ACTION`
+to an executable path and `SLACK_REX_COPY_ACTION_KEYS` to one or more
+space-separated Visual mode bindings, for example `zA space+zA`. Both
+settings are optional. The binding opens a separate question field.
+`Ctrl+P` previews the text, `Esc` goes back and `Ctrl+Y` or `Ctrl+S`
+submits. The program receives `{"selection":"…","question":"…"}` on
+standard input. It runs directly, without a shell. Exit zero to return
+to Slack or exit nonzero and write an error to stderr to keep the question.
 
 ### Global Rex Shortcuts (from *any* Rex pane)
 

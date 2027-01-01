@@ -1,12 +1,14 @@
 package tui
 
 import (
-	"os/exec"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/kvkenyon/slack-rex/internal/store"
 )
 
@@ -14,7 +16,6 @@ func TestCopyChordWhileComposing(t *testing.T) {
 	m := misdirectModel(misdirectDM)
 	m.vim.enabled = true
 	m.copyKey = "ctrl+g y"
-	t.Setenv("TMPDIR", t.TempDir())
 	m.messages = []store.Message{misdirectMsg("D1", "1.0", "alice")}
 	m.setFocus(focusComposer)
 	typeKeys(m, "in progress")
@@ -22,8 +23,22 @@ func TestCopyChordWhileComposing(t *testing.T) {
 	if !strings.Contains(m.View().Content, "y copy") {
 		t.Fatal("no copy chord hint")
 	}
-	_, cmd := m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
-	if cmd == nil || m.composer.Value() != "in progress" || m.focus != focusComposer {
+	m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	typeKeys(m, "viw")
+	frame := m.View().Content
+	if strings.Contains(ansi.Strip(frame), "Enter send") {
+		t.Fatal("the paused composer still advertises sending")
+	}
+	for _, want := range []string{"VISUAL", "alice", "in progress", "text from alice"} {
+		if !strings.Contains(ansi.Strip(frame), want) {
+			t.Fatalf("missing %q in Slack frame:\n%s", want, frame)
+		}
+	}
+	if !strings.Contains(frame, "\x1b[7m") {
+		t.Fatal("missing inline selection highlight")
+	}
+	typeKeys(m, "y")
+	if m.vim.register != "text" || m.composer.Value() != "in progress" || m.focus != focusComposer {
 		t.Fatal("copy mode must preserve the focused draft")
 	}
 }
@@ -101,12 +116,12 @@ func TestCopySnapshotUsesThreadAndLogicalLines(t *testing.T) {
 	m.threadMsgs[1].Text = strings.Repeat("long ", 50) + "reply"
 	m.threadIdx = 1
 	m.setFocus(focusComposer)
-	text, row := m.copyTranscript()
-	if row != 4 || text != "First\nSecond\n\n"+m.threadMsgs[1].Text {
-		t.Fatalf("row=%d transcript=%q", row, text)
+	snapshot := m.copyTranscript()
+	if snapshot.pos != len("First\nSecond\n\n") || strings.Join(snapshot.cells, "") != "First\nSecond\n\n"+m.threadMsgs[1].Text {
+		t.Fatal("wrong transcript or start position")
 	}
 	m.threadMsgs[1].TeamID = "T2"
-	if text, _ := m.copyTranscript(); text != "" {
+	if m.copyTranscript() != nil {
 		t.Fatal("stale workspace snapshot")
 	}
 }
@@ -116,7 +131,7 @@ func TestCopyRegisters(t *testing.T) {
 	m.copyKey = "f6"
 	m.vim.enabled = true
 	deliver := func(name, text string) {
-		m.Update(copyResult{key: m.activeKey(), Name: name, Text: text})
+		m.finishCopy(copyResult{key: m.activeKey(), Name: name, Text: text})
 	}
 	deliver("", "default")
 	deliver("a", "one")
@@ -129,7 +144,7 @@ func TestCopyRegisters(t *testing.T) {
 	}
 	old := m.activeKey()
 	m.openConversation(misdirectPublic, "")
-	m.Update(copyResult{key: old, Text: "late"})
+	m.finishCopy(copyResult{key: old, Text: "late"})
 	m.setFocus(focusComposer)
 	pressEsc(m)
 	typeKeys(m, `"app`)
@@ -142,8 +157,8 @@ func TestCopyRegisterChecksDestinationOnPaste(t *testing.T) {
 	m := misdirectModel(misdirectDM)
 	m.copyKey = "f6"
 	m.vim.enabled = true
-	m.Update(copyResult{key: m.activeKey(), Text: "private"})
-	m.Update(copyResult{key: m.activeKey(), Text: "private", Name: "a"})
+	m.finishCopy(copyResult{key: m.activeKey(), Text: "private"})
+	m.finishCopy(copyResult{key: m.activeKey(), Text: "private", Name: "a"})
 	// A triage handoff can change the target outside openConversation.
 	ch := misdirectPublic
 	m.activeChan = &ch
@@ -155,10 +170,8 @@ func TestCopyRegisterChecksDestinationOnPaste(t *testing.T) {
 	}
 }
 
-func TestNeovimTranscriptYanks(t *testing.T) {
-	if _, err := exec.LookPath("nvim"); err != nil {
-		t.Skip("requires Neovim")
-	}
+func TestInlineTranscriptYanks(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	for _, tc := range []struct{ keys, text, name string }{
 		{"yi(", "copy", ""},
 		{"vi(y", "copy", ""},
@@ -172,21 +185,120 @@ func TestNeovimTranscriptYanks(t *testing.T) {
 		{"Gyi[", "nested", ""},
 		{"3j0fβyit", "βeta", ""},
 		{"3jyat", "alpha\tβeta", ""},
+		{"vlloy", "per", ""},
+		{"Gvi[y", "nested", ""},
+		{"Vjy", "perf(copy): fix\nnext line", ""},
+		{"ggjkyy", "before", ""},
 	} {
 		t.Run(tc.keys, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "yank")
-			cmd := copyEditor("before\n\nperf(copy): fix\nnext line\n\n| alpha | βeta |\n\n[nested]", 3, path)
-			cmd.Args = append([]string{cmd.Args[0], "--headless"}, cmd.Args[1:]...)
-			cmd.Args = append(cmd.Args, "-c", "normal "+tc.keys, "-c", "qa!")
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("nvim: %v %s", err, out)
+			m := misdirectModel(misdirectDM)
+			m.vim.enabled = true
+			m.copyKey = "f6"
+			m.messages = []store.Message{misdirectMsg("D1", "1.0", "Jo"), misdirectMsg("D1", "2.0", "Alex")}
+			m.messages[0].Text = "before"
+			m.messages[1].Text = "perf(copy): fix\nnext line\n\n| alpha | βeta |\n\n[nested]"
+			m.msgIdx = 1
+			m.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+			typeKeys(m, tc.keys)
+			got := m.copyMode.last
+			if tc.name != "" {
+				got = m.copyMode.named[tc.name[0]]
 			}
-			got := readCopyResult(path, "key", nil)
-			if got.err != nil || got.Text != tc.text || got.Name != tc.name {
-				t.Fatalf("got %+v: %s", got, out)
+			if got.Text != tc.text || got.Name != tc.name {
+				t.Fatalf("got %+v", got)
 			}
 		})
+	}
+}
+
+func TestInlineCopyThreadKeepsLogicalTextOnResize(t *testing.T) {
+	m := misdirectModel(misdirectDM)
+	m.vim.enabled = true
+	m.copyKey = "f6"
+	m.openConversation(misdirectDM, "1.0")
+	m.messages = []store.Message{misdirectMsg("D1", "2.0", "timeline")}
+	m.threadMsgs = []store.Message{misdirectMsg("D1", "1.0", "parent")}
+	body := strings.Repeat("water ", 22) + "final 👩‍💻"
+	m.threadMsgs[0].Text = body
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+	typeKeys(m, "V")
+	before := ansi.Strip(m.View().Content)
+	if !strings.Contains(before, "timeline") || !strings.Contains(before, "parent") || !strings.Contains(before, "VISUAL LINE") {
+		t.Fatal("selection hid the conversation or thread")
+	}
+	m.threadMsgs[0].Text = "replacement"
+	m.Update(tea.WindowSizeMsg{Width: 68, Height: 23})
+	view := m.View().Content
+	if !strings.Contains(ansi.Strip(view), "final") || strings.Contains(view, "replacement") || strings.Count(view, "\x1b[7m") < 2 {
+		t.Fatal("the selected text changed or lost its highlight during resize")
+	}
+	typeKeys(m, "y")
+	if m.vim.register != body {
+		t.Fatalf("copied %q", m.vim.register)
+	}
+}
+
+func TestInlineBlockAndSearch(t *testing.T) {
+	m := misdirectModel(misdirectDM)
+	m.vim.enabled = true
+	m.copyKey = "f6"
+	m.messages = []store.Message{misdirectMsg("D1", "1.0", "author")}
+	m.messages[0].Text = "a界cd\nb界ef\nfind 👩‍💻 now"
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+	typeKeys(m, "l")
+	m.Update(tea.KeyPressMsg{Code: 'v', Mod: tea.ModCtrl})
+	typeKeys(m, "jly")
+	if m.vim.register != "界c\n界e" {
+		t.Fatalf("block %q", m.vim.register)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+	typeKeys(m, "/find")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	typeKeys(m, "wvy")
+	if m.vim.register != "👩‍💻" {
+		t.Fatalf("grapheme %q", m.vim.register)
+	}
+}
+
+func TestSelectionActionIsExplicitAndIsolated(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "result")
+	t.Setenv("SELECTION_OUT", out)
+	m := misdirectModel(misdirectDM)
+	m.copyKey = "f6"
+	m.copyActionKeys = []string{"zA", "space+zA"}
+	m.copyAction = filepath.Join(dir, "fixture action")
+	if err := os.WriteFile(m.copyAction, []byte("#!/bin/sh\n[ \"$#\" = 0 ] && cat > \"$SELECTION_OUT\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	m.messages = []store.Message{misdirectMsg("D1", "1.0", "Jo")}
+	m.messages[0].Text = "private (public) extra"
+	m.setFocus(focusComposer)
+	typeKeys(m, "draft")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+	typeKeys(m, "vi( zA")
+	m.Update(tea.PasteMsg{Content: "Why?"})
+	m.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+	frame := ansi.Strip(m.View().Content)
+	if !strings.Contains(frame, "PREVIEW") || !strings.Contains(frame, "Why?") {
+		t.Fatal("missing preview")
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatal("preview launched action")
+	}
+	typeKeys(m, "q")
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl})
+	if cmd == nil {
+		t.Fatal("missing action")
+	}
+	m.Update(cmd())
+	data, err := os.ReadFile(out)
+	var got map[string]string
+	if err != nil || json.Unmarshal(data, &got) != nil || len(got) != 2 || got["selection"] != "public" || got["question"] != "Why?" {
+		t.Fatalf("wrong payload %q: %v", data, err)
+	}
+	if m.copyMode.active != nil || m.composer.Value() != "draft" || m.copyMode.last.Text != "" {
+		t.Fatal("changed draft or register")
 	}
 }
 
