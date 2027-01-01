@@ -17,7 +17,7 @@ type transcript struct {
 	key                     string
 	thread                  bool
 	messages                []store.Message
-	selected, top           int
+	selected, top, cursorY  int
 	cache                   msgListCache
 	cells                   []string // grapheme clusters, including logical newlines
 	starts                  []int    // first cell of each message

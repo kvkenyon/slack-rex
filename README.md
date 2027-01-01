@@ -219,9 +219,14 @@ in place. Copy mode runs entirely inside the TUI.
 To ask an external program about a selection, set `SLACK_REX_COPY_ACTION`
 to an executable path and `SLACK_REX_COPY_ACTION_KEYS` to one or more
 space-separated Visual mode bindings, for example `zA space+zA`. Both
-settings are optional. The binding opens a separate question field.
-`Ctrl+P` previews the text, `Esc` goes back and `Ctrl+Y` or `Ctrl+S`
-submits. The program receives `{"selection":"…","question":"…"}` on
+settings are optional. The binding opens a floating question editor over
+the conversation. Enter adds a line. With `SLACK_REX_VIM=1`, the editor
+starts in Insert mode and has its own undo history and register. Press
+`Esc` to switch to Normal mode, then `q` or `Esc` to return to the selection.
+Without Vim editing, a single `Esc` cancels.
+
+`Ctrl+P` previews the question and excerpt. Press `q` to go back or
+`Ctrl+Y` or `Ctrl+S` to submit. The program receives `{"selection":"…","question":"…"}` on
 standard input. It runs directly, without a shell. Exit zero to return
 to Slack or exit nonzero and write an error to stderr to keep the question.
 

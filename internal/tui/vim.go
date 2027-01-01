@@ -4,6 +4,7 @@ import (
 	"strings"
 	"unicode"
 
+	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 )
 
@@ -33,12 +34,11 @@ func (v vimComposer) hint() string {
 	}
 }
 
-func (m *Model) vimSnapshot() vimSnapshot {
-	return vimSnapshot{m.composer.Value(), m.composer.Line(), m.composer.Column()}
+func snapshotOf(t *textarea.Model) vimSnapshot {
+	return vimSnapshot{t.Value(), t.Line(), t.Column()}
 }
 
-func (m *Model) vimRestore(s vimSnapshot) {
-	t := &m.composer
+func vimRestore(t *textarea.Model, s vimSnapshot) {
 	if t.Value() != s.text {
 		t.SetValue(s.text)
 	}
@@ -52,7 +52,7 @@ func (m *Model) vimRestore(s vimSnapshot) {
 
 // Motions cross hard line breaks. Treat a non-space run (such as a URL or
 // Slack mention) as one word and let the textarea snap to grapheme boundaries.
-func (m *Model) vimWord(s vimSnapshot, key string) {
+func vimWord(t *textarea.Model, s vimSnapshot, key string) {
 	text := []rune(s.text)
 	i := 0
 	for range s.row {
@@ -89,7 +89,7 @@ func (m *Model) vimWord(s vimSnapshot, key string) {
 	prefix := string(text[:i])
 	s.row = strings.Count(prefix, "\n")
 	s.col = len([]rune(prefix[strings.LastIndexByte(prefix, '\n')+1:]))
-	m.vimRestore(s)
+	vimRestore(t, s)
 }
 
 func (v *vimComposer) remember(s vimSnapshot) {
@@ -100,20 +100,46 @@ func (v *vimComposer) remember(s vimSnapshot) {
 	v.redo = nil
 }
 
-func (m *Model) leaveVisual() {
-	t := &m.composer
+func (v *vimComposer) leaveVisual(t *textarea.Model) {
 	// Forward selections end one character past the last highlighted cell.
 	if _, end, ok := t.Selection(); ok && t.Line() == end.Row && t.Column() == end.Col {
 		t.SetCursorColumn(end.Col - 1)
 	}
 	t.ClearSelection()
-	m.vim.visual = false
+	v.visual = false
 }
 
-// vimKey consumes all normal/visual keys, including Enter. Only insert mode
-// falls through to ordinary text entry, autocomplete and submission.
+// Only the Slack draft participates in autocomplete and transcript registers.
 func (m *Model) vimKey(key string) bool {
-	v, t := &m.vim, &m.composer
+	v := &m.vim
+	if !v.normal && key == "esc" {
+		m.clearComposerAutocomplete()
+	}
+	if v.normal && !v.visual && key != "esc" && m.copyKey != "" {
+		switch {
+		case v.pending == "" && key == `"`:
+			v.pending = key
+			return true
+		case v.pending == `"` && isNamedRegister(key):
+			v.pending += strings.ToLower(key)
+			return true
+		case strings.HasPrefix(v.pending, `"`) && len(v.pending) == 2:
+			reg := m.copyMode.named[v.pending[1]]
+			v.pending = ""
+			if (key != "p" && key != "P") || reg.Text == "" || reg.key != m.activeKey() {
+				return true
+			}
+			saved, linewise := v.register, v.linewise
+			defer func() { v.register, v.linewise = saved, linewise }()
+			v.register, v.linewise = reg.Text, reg.Linewise
+		}
+	}
+	return v.edit(&m.composer, key)
+}
+
+// Each input owns its modes, undo history, and unnamed register. Only Insert
+// mode and an unhandled Normal Escape fall through to the input's own handler.
+func (v *vimComposer) edit(t *textarea.Model, key string) bool {
 	if !v.normal {
 		if key != "esc" {
 			return false
@@ -124,7 +150,6 @@ func (m *Model) vimKey(key string) bool {
 		t.ClearSelection()
 		t.SetCursorColumn(t.Column() - 1)
 		v.normal = true
-		m.clearComposerAutocomplete()
 		return true
 	}
 	if key == "esc" {
@@ -132,11 +157,11 @@ func (m *Model) vimKey(key string) bool {
 			return false // existing composer exit, including edit/attachment cancellation
 		}
 		v.pending = ""
-		m.leaveVisual()
+		v.leaveVisual(t)
 		return true
 	}
 
-	before := m.vimSnapshot()
+	before := snapshotOf(t)
 	lines := strings.Split(before.text, "\n")
 	row, col := before.row, before.col
 	line := []rune(lines[row])
@@ -173,13 +198,13 @@ func (m *Model) vimKey(key string) bool {
 			}
 			move(vimArrows[key], true)
 		case "v":
-			m.leaveVisual()
+			v.leaveVisual(t)
 		case "d", "x", "c", "y":
 			if t.HasSelection() {
 				v.register, v.linewise = t.SelectedText(), false
 				if key == "y" {
 					start, _, _ := t.Selection()
-					m.vimRestore(vimSnapshot{before.text, start.Row, start.Col})
+					vimRestore(t, vimSnapshot{before.text, start.Row, start.Col})
 				} else {
 					t.DeleteSelection()
 					if key == "c" {
@@ -195,33 +220,15 @@ func (m *Model) vimKey(key string) bool {
 		return true
 	}
 
-	if v.pending == `"` && isNamedRegister(key) {
-		v.pending += strings.ToLower(key)
-		return true
-	}
-	if strings.HasPrefix(v.pending, `"`) && len(v.pending) == 2 {
-		reg := m.copyMode.named[v.pending[1]]
-		v.pending = ""
-		if (key != "p" && key != "P") || reg.Text == "" || reg.key != m.activeKey() {
-			return true
-		}
-		saved, linewise := v.register, v.linewise
-		defer func() { v.register, v.linewise = saved, linewise }()
-		v.register, v.linewise = reg.Text, reg.Linewise
-	}
 	key, v.pending = v.pending+key, ""
 	cut := func(start, end int) {
 		if start < end {
 			v.register, v.linewise = string(line[start:end]), false
 			lines[row] = string(line[:start]) + string(line[end:])
-			m.vimRestore(vimSnapshot{strings.Join(lines, "\n"), row, start})
+			vimRestore(t, vimSnapshot{strings.Join(lines, "\n"), row, start})
 		}
 	}
 	switch key {
-	case `"`:
-		if m.copyKey != "" {
-			v.pending = key
-		}
 	case "g", "d", "c", "y", "di", "ci":
 		v.pending = key
 	case "h", "j", "k", "l":
@@ -284,7 +291,7 @@ func (m *Model) vimKey(key string) bool {
 		} else {
 			lines = append(lines[:row], lines[row+1:]...)
 		}
-		m.vimRestore(vimSnapshot{strings.Join(lines, "\n"), min(row, len(lines)-1), 0})
+		vimRestore(t, vimSnapshot{strings.Join(lines, "\n"), min(row, len(lines)-1), 0})
 		if key == "cc" {
 			insert()
 		}
@@ -313,12 +320,12 @@ func (m *Model) vimKey(key string) bool {
 		}
 		if n := len(*from); n > 0 {
 			*to = append(*to, before)
-			m.vimRestore((*from)[n-1])
+			vimRestore(t, (*from)[n-1])
 			*from = (*from)[:n-1]
 		}
 		return true
 	case "w", "b", "e":
-		m.vimWord(before, key)
+		vimWord(t, before, key)
 	case "cw", "dw", "ciw", "diw":
 		start, end := col, col
 		space := col < len(line) && unicode.IsSpace(line[col])

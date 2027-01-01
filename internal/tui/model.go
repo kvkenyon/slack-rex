@@ -1127,8 +1127,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyPressMsg:
 			return m, m.transcriptKey(event)
 		case tea.PasteMsg:
-			if t.action != nil && !t.action.preview && !t.action.busy {
-				t.action.input.InsertString(sanitizeTerminalText(event.Content))
+			if t.action != nil {
+				t.action.paste(tea.PasteMsg{Content: sanitizeTerminalText(event.Content)})
 			} else if t.searching {
 				t.query += sanitizeTerminalText(event.Content)
 			}
@@ -1138,6 +1138,11 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	switch msg := msg.(type) {
+	case selectionPaste:
+		if t := m.copyMode.active; t != nil && t.action == msg.prompt {
+			t.action.paste(msg.msg)
+		}
+		return m, nil
 	case selectionDone:
 		if t := m.copyMode.active; t != nil && t.action == msg.prompt {
 			if msg.err != "" {
@@ -1253,7 +1258,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.focus == focusComposer && m.modal == modalNone {
 			if m.vim.normal {
-				m.vim.remember(m.vimSnapshot())
+				m.vim.remember(snapshotOf(&m.composer))
 				m.vim.visual, m.vim.pending = false, ""
 			}
 			var cmd tea.Cmd
@@ -2274,7 +2279,7 @@ func (m *Model) setFocus(f focusArea) {
 		m.composer.ClearSelection()
 		m.vim = vimComposer{enabled: true}
 		if f == focusComposer {
-			m.vim.insertStart = m.vimSnapshot()
+			m.vim.insertStart = snapshotOf(&m.composer)
 			if reg := m.copyMode.last; reg.key == m.activeKey() {
 				m.vim.register, m.vim.linewise = reg.Text, reg.Linewise
 			}
@@ -3534,6 +3539,9 @@ func (m *Model) View() tea.View {
 	if m.sel.active {
 		frame = strings.Join(applySelectionHighlight(frameLines, m.sel), "\n")
 	}
+	if t := m.copyMode.active; t != nil && t.action != nil {
+		frame = m.overlaySelectionPrompt(frame, t)
+	}
 
 	v.SetContent(frame)
 	if len(m.frameImages) > 0 {
@@ -4294,6 +4302,7 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 	if t != nil {
 		cursor := t.cursorRow(flat)
 		top = max(0, min(maxTop, min(cursor, max(top, cursor-maxLines+1))))
+		t.cursorY = baseY + cursor - top
 	}
 	if !manualScroll {
 		selSpan := spans[selEntryPos]
@@ -4412,9 +4421,6 @@ func (m *Model) renderCenteredRule(label string, w int, st lipgloss.Style) strin
 }
 
 func (m *Model) renderComposer(w int, isThread bool) string {
-	if t := m.copyMode.active; t != nil && t.thread == isThread && t.action != nil {
-		return m.renderSelectionPrompt(t.action, w)
-	}
 	innerW := w - 4 // border(2) + padding(2)
 	if innerW < 12 {
 		innerW = 12

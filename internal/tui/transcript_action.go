@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
 	"os/exec"
 	"strings"
 	"time"
 
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -18,6 +20,7 @@ import (
 type selectionPrompt struct {
 	selection     string
 	input         textarea.Model
+	vim           vimComposer
 	preview, busy bool
 	offset        int
 	err           string
@@ -26,6 +29,24 @@ type selectionPrompt struct {
 type selectionDone struct {
 	prompt *selectionPrompt
 	err    string
+}
+
+// An asynchronous clipboard result belongs to the question that requested it,
+// even if the user closes the dialog before the clipboard responds.
+type selectionPaste struct {
+	prompt *selectionPrompt
+	msg    tea.Msg
+}
+
+func (p *selectionPrompt) paste(msg tea.Msg) {
+	if p.preview || p.busy {
+		return
+	}
+	if p.vim.normal {
+		p.vim.remember(snapshotOf(&p.input))
+		p.vim.visual, p.vim.pending = false, ""
+	}
+	p.input, _ = p.input.Update(msg)
 }
 
 func (m *Model) actionKey(t *transcript, key string) bool {
@@ -46,11 +67,15 @@ func (m *Model) actionKey(t *transcript, key string) bool {
 			input := textarea.New()
 			input.ShowLineNumbers = false
 			input.Prompt = ""
-			input.Placeholder = "Ask about the selection…"
+			input.Placeholder = "Write a question…"
 			input.SetVirtualCursor(true)
-			input.SetHeight(2)
+			input.EndOfBufferCharacter = ' '
+			input.CharLimit = 8000
 			input.Focus()
-			t.action = &selectionPrompt{selection: t.selectedText(), input: input}
+			t.action = &selectionPrompt{
+				selection: t.selectedText(), input: input,
+				vim: vimComposer{enabled: m.vim.enabled},
+			}
 		}
 		return true
 	}
@@ -64,10 +89,13 @@ func (m *Model) promptKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 	p.err = ""
-	switch msg.String() {
+	key := msg.String()
+	switch key {
 	case "esc", "ctrl+c":
 		if p.preview {
 			p.preview = false
+		} else if key == "esc" && p.vim.enabled && p.vim.edit(&p.input, key) {
+			p.input, _ = p.input.Update(tea.KeyPressMsg{})
 		} else {
 			t.action = nil
 		}
@@ -104,7 +132,7 @@ func (m *Model) promptKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 	default:
 		if p.preview {
-			switch msg.String() {
+			switch key {
 			case "q":
 				p.preview = false
 			case "j", "down":
@@ -114,6 +142,19 @@ func (m *Model) promptKey(msg tea.KeyPressMsg) tea.Cmd {
 			}
 			return nil
 		}
+		if p.vim.enabled {
+			if key == "q" && p.vim.normal && !p.vim.visual && p.vim.pending == "" {
+				t.action = nil
+				return nil
+			}
+			if p.vim.edit(&p.input, key) {
+				p.input, _ = p.input.Update(tea.KeyPressMsg{})
+				return nil
+			}
+		}
+		if key == "ctrl+v" {
+			return func() tea.Msg { return selectionPaste{p, textarea.Paste()} }
+		}
 		var cmd tea.Cmd
 		p.input, cmd = p.input.Update(msg)
 		return cmd
@@ -121,15 +162,46 @@ func (m *Model) promptKey(msg tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
-func (m *Model) renderSelectionPrompt(p *selectionPrompt, w int) string {
+// Draw above the existing Slack frame so opening, previewing and cancelling a
+// question never resize the message list or change its scroll position.
+func (m *Model) overlaySelectionPrompt(frame string, t *transcript) string {
+	p := t.action
+	w := max(1, min(102, m.width-2))
+	// Prefer the bottom edge, but keep the selected row in view on short
+	// screens by using the larger gap above or below it.
+	above, below := t.cursorY-1, m.height-t.cursorY-2
+	h := min(11, max(5, above, below), max(1, m.height-1))
+	x, y := (m.width-w)/2, m.height-h-1
+	if below < h && above >= h {
+		y = 1
+	}
 	inner := max(1, w-4)
-	p.input.SetWidth(inner)
-	body := "Ask about selection\n" + p.input.View()
+	title := "Ask about selection"
+	if m.activeChan != nil {
+		title += " · " + sanitizeTerminalText(m.activeChan.DisplayName)
+	}
+	var body string
 	if p.preview {
 		lines := strings.Split(ansi.Hardwrap(p.input.Value()+"\n\nSlack excerpt:\n"+p.selection, inner, true), "\n")
-		height := min(len(lines), max(3, m.height/3))
-		p.offset = min(p.offset, len(lines)-height)
-		body = strings.Join(lines[p.offset:p.offset+height], "\n")
+		height := max(1, h-3)
+		p.offset = min(p.offset, max(0, len(lines)-height))
+		body = strings.Join(lines[p.offset:min(len(lines), p.offset+height)], "\n")
+	} else {
+		p.input.SetWidth(inner)
+		p.input.SetHeight(max(1, h-4))
+		excerpt := strings.Join(strings.Fields(p.selection), " ")
+		body = m.styles.subtle.Render(ansi.Truncate("│ "+excerpt, inner, "…")) + "\n" + p.input.View()
 	}
-	return m.styles.composerActive.Width(w).Render(body)
+	header := m.styles.header.Render(ansi.Truncate(title, inner, "…"))
+	box := m.styles.composerActive.Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(header + "\n" + body)
+	// Terminal images are emitted separately from the text frame.
+	bounds := image.Rect(x, y, x+w, y+h)
+	visible := m.frameImages[:0]
+	for _, img := range m.frameImages {
+		if !bounds.Overlaps(image.Rect(img.X, img.Y, img.X+img.Width, img.Y+img.Height)) {
+			visible = append(visible, img)
+		}
+	}
+	m.frameImages = visible
+	return lipgloss.NewCompositor(lipgloss.NewLayer(frame), lipgloss.NewLayer(box).X(x).Y(y).Z(1)).Render()
 }

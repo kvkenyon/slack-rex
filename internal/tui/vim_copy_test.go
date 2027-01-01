@@ -302,6 +302,130 @@ func TestSelectionActionIsExplicitAndIsolated(t *testing.T) {
 	}
 }
 
+func TestQuestionModalVimEditingIsIndependent(t *testing.T) {
+	m := misdirectModel(misdirectDM)
+	m.vim.enabled = true
+	m.copyKey, m.copyAction, m.copyActionKeys = "f6", "unused", []string{"gA", "space+ga"}
+	m.messages = []store.Message{misdirectMsg("D1", "1.0", "Jo")}
+	m.setFocus(focusComposer)
+	typeKeys(m, "untouched draft")
+	pressEsc(m)
+	typeKeys(m, "yy")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+	typeKeys(m, "viw ga")
+	check := func(mode, text string) {
+		t.Helper()
+		frame := ansi.Strip(m.View().Content)
+		if !strings.Contains(frame, mode) || !strings.Contains(frame, "text from Jo") || !strings.Contains(frame, "Ask about selection") {
+			t.Fatalf("missing %s dialog over the conversation:\n%s", mode, frame)
+		}
+		if p := m.copyMode.active.action; p == nil || p.input.Value() != text {
+			t.Fatalf("wanted question %q", text)
+		}
+	}
+	typeKeys(m, "Was it Friday")
+	pressEsc(m)
+	check("NORMAL", "Was it Friday")
+	typeKeys(m, "ciwMonday")
+	check("INSERT", "Was it Monday")
+	pressEsc(m)
+	typeKeys(m, "0vll")
+	check("VISUAL", "Was it Monday")
+	typeKeys(m, "cIs")
+	pressEsc(m)
+	typeKeys(m, "u")
+	check("NORMAL", "Was it Monday")
+	m.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+	typeKeys(m, "q")
+	check("NORMAL", "Was it Monday")
+	typeKeys(m, "q")
+	if tcopy := m.copyMode.active; tcopy == nil || tcopy.action != nil || tcopy.selectedText() != "text" {
+		t.Fatal("cancel did not restore the Visual selection")
+	}
+	if m.composer.Value() != "untouched draft" || m.vim.register != "untouched draft" || !m.vim.normal {
+		t.Fatal("question editing changed the Slack draft or its register")
+	}
+}
+
+func TestQuestionModalKeepsTimelineLayout(t *testing.T) {
+	m := misdirectModel(misdirectDM)
+	m.copyKey, m.copyAction, m.copyActionKeys = "f6", "unused", []string{"gA"}
+	m.messages = []store.Message{misdirectMsg("D1", "1.0", "Jo")}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+	typeKeys(m, "viw")
+	m.View()
+	rect := m.composerRect
+	typeKeys(m, "gAq")
+	m.View()
+	if m.composerRect != rect || m.copyMode.active.action.input.Value() != "q" {
+		t.Fatal("opening the prompt reflowed Slack or intercepted normal typing")
+	}
+	pressEsc(m)
+	if m.copyMode.active.action != nil {
+		t.Fatal("plain editing needs one Escape")
+	}
+}
+
+func TestQuestionModalLeavesSelectedRowVisibleAfterResize(t *testing.T) {
+	m := misdirectModel(misdirectDM)
+	m.copyKey, m.copyAction, m.copyActionKeys = "f6", "unused", []string{"gA"}
+	m.messages = []store.Message{misdirectMsg("D1", "1.0", "Jo")}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+	typeKeys(m, "viwgAWhy?")
+	m.Update(tea.WindowSizeMsg{Width: 62, Height: 16})
+	frame := ansi.Strip(m.View().Content)
+	if !strings.Contains(frame, "text from Jo") || !strings.Contains(frame, "Why?") {
+		t.Fatalf("prompt obscured the selected message:\n%s", frame)
+	}
+}
+
+func TestQuestionPreviewNeedsExplicitSubmit(t *testing.T) {
+	m := misdirectModel(misdirectDM)
+	m.copyKey, m.copyAction, m.copyActionKeys = "f6", "unused", []string{"gA"}
+	m.vim.enabled = true
+	m.messages = []store.Message{misdirectMsg("D1", "1.0", "Jo")}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+	typeKeys(m, "viwgAFirst")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	typeKeys(m, "second")
+	m.Update(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+	typeKeys(m, "s")
+	p := m.copyMode.active.action
+	if p.busy || !p.preview || p.input.Value() != "First\nsecond" {
+		t.Fatal("typing in preview submitted or changed the question")
+	}
+	pressEsc(m)
+	pressEsc(m)
+	typeKeys(m, "kciwNew")
+	if p.input.Value() != "New\nsecond" {
+		t.Fatalf("multiline edit: %q", p.input.Value())
+	}
+}
+
+func TestClosedQuestionIgnoresDelayedPaste(t *testing.T) {
+	m := misdirectModel(misdirectDM)
+	m.copyKey, m.copyAction, m.copyActionKeys = "f6", "unused", []string{"gA"}
+	m.messages = []store.Message{misdirectMsg("D1", "1.0", "Jo")}
+	m.setFocus(focusComposer)
+	typeKeys(m, "draft")
+	m.Update(tea.KeyPressMsg{Code: tea.KeyF6})
+	typeKeys(m, "viwgA")
+	old := m.copyMode.active.action
+	pressEsc(m)
+	typeKeys(m, "gAnew")
+	late := selectionPaste{old, tea.PasteMsg{Content: "late"}}
+	m.Update(late)
+	if m.copyMode.active.action.input.Value() != "new" {
+		t.Fatal("late paste reached new question")
+	}
+	pressEsc(m)
+	typeKeys(m, "q")
+	m.Update(late)
+	if m.composer.Value() != "draft" {
+		t.Fatal("late paste reached Slack draft")
+	}
+}
+
 func TestCopyBindingValidation(t *testing.T) {
 	for _, key := range []string{"", "f6", "alt+g", "ctrl+g y"} {
 		if !validCopyKey(key) {

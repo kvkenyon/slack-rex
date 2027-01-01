@@ -88,9 +88,19 @@ func (m *Model) transcriptHint(t *transcript) string {
 			return m.styles.errorText.Render(p.err)
 		case p.preview:
 			return "PREVIEW · j/k scroll · q back · Ctrl+Y submit"
-		default:
-			return "QUESTION · Ctrl+Y submit · Ctrl+P preview · Esc cancel"
 		}
+		mode, cancel := "QUESTION", "Esc cancel"
+		if p.vim.enabled {
+			switch {
+			case p.vim.visual:
+				mode, cancel = "VISUAL", "Esc normal"
+			case p.vim.normal:
+				mode, cancel = "NORMAL "+p.vim.pending, "i insert · q/Esc cancel"
+			default:
+				mode, cancel = "INSERT", "Esc normal"
+			}
+		}
+		return mode + " · Ctrl+Y submit · Ctrl+P preview · " + cancel
 	}
 	if t.searching {
 		return "/" + sanitizeTerminalText(t.query) + "▎"
