@@ -253,6 +253,7 @@ type clickRect struct {
 }
 
 type msgLineMeta struct {
+	copyRow      *cellSpan
 	line         string
 	msgIdx       int
 	isThreadHint bool
@@ -363,6 +364,11 @@ type Model struct {
 	refreshedChans  map[string]bool
 
 	composer               textarea.Model
+	vim                    vimComposer
+	copyKey                string
+	copyAction             string
+	copyActionKeys         []string
+	copyMode               transcriptCopy
 	sectionEditor          sectionEditor
 	modalInput             textinput.Model
 	switcherIdx            int
@@ -692,6 +698,7 @@ func (m *Model) setStatus(text string) tea.Cmd {
 }
 
 func (m *Model) setStatusRendered(rendered string) tea.Cmd {
+	m.copyMode.prefix = false
 	m.statusLine = rendered
 	m.statusSeq++
 	if rendered == "" {
@@ -793,6 +800,9 @@ func (m *Model) isActiveChannel(teamID, channelID string) bool {
 // Only explicit navigation may call this: async load results must never change the
 // destination, or a late response could redirect a message the user is typing.
 func (m *Model) openConversation(ch store.Channel, threadTS string) {
+	if m.activeKey() != conversationKey(ch.TeamID, ch.ID, threadTS) {
+		m.copyMode = transcriptCopy{}
+	}
 	// Unsent text and staged files stay with the conversation they were meant for.
 	m.stashComposer()
 	m.activeChan = &ch
@@ -1097,6 +1107,9 @@ func (m *Model) syncOSCStatus() {
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	model, cmd := m.update(msg)
+	if t := m.copyMode.active; t != nil && (t.key != m.activeKey() || m.triageMode || m.modal != modalNone) {
+		m.copyMode.active = nil
+	}
 	if m.drawer != nil && !m.drawer.matches(m) {
 		m.drawer = nil
 	}
@@ -1109,7 +1122,37 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if t := m.copyMode.active; t != nil {
+		switch event := msg.(type) {
+		case tea.KeyPressMsg:
+			return m, m.transcriptKey(event)
+		case tea.PasteMsg:
+			if t.action != nil {
+				t.action.paste(tea.PasteMsg{Content: sanitizeTerminalText(event.Content)})
+			} else if t.searching {
+				t.query += sanitizeTerminalText(event.Content)
+			}
+			return m, nil
+		case tea.MouseClickMsg, tea.MouseMotionMsg, tea.MouseReleaseMsg, tea.MouseWheelMsg:
+			return m, nil
+		}
+	}
 	switch msg := msg.(type) {
+	case selectionPaste:
+		if t := m.copyMode.active; t != nil && t.action == msg.prompt {
+			t.action.paste(msg.msg)
+		}
+		return m, nil
+	case selectionDone:
+		if t := m.copyMode.active; t != nil && t.action == msg.prompt {
+			if msg.err != "" {
+				t.action.busy, t.action.err = false, msg.err
+			} else {
+				m.copyMode.active = nil
+				return m, m.setStatus("Selection submitted")
+			}
+		}
+		return m, nil
 	case sectionEditedMsg:
 		return m, m.finishSectionEdit(msg)
 	case tea.WindowSizeMsg:
@@ -1153,6 +1196,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case clearStatusMsg:
 		if msg.seq == m.statusSeq {
 			m.statusLine = ""
+			m.copyMode.prefix = false
 		}
 		return m, nil
 
@@ -1213,6 +1257,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		if m.focus == focusComposer && m.modal == modalNone {
+			if m.vim.normal {
+				m.vim.remember(snapshotOf(&m.composer))
+				m.vim.visual, m.vim.pending = false, ""
+			}
 			var cmd tea.Cmd
 			m.composer, cmd = m.composer.Update(msg)
 			return m, cmd
@@ -2227,6 +2275,16 @@ func (m *Model) confirmEmojiSelection() (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) setFocus(f focusArea) {
+	if m.vim.enabled && (f != focusComposer || m.focus != focusComposer) {
+		m.composer.ClearSelection()
+		m.vim = vimComposer{enabled: true}
+		if f == focusComposer {
+			m.vim.insertStart = snapshotOf(&m.composer)
+			if reg := m.copyMode.last; reg.key == m.activeKey() {
+				m.vim.register, m.vim.linewise = reg.Text, reg.Linewise
+			}
+		}
+	}
 	m.focus = f
 	if f == focusComposer {
 		m.composer.Focus()
@@ -2276,6 +2334,10 @@ func (m *Model) loadDraftIntoComposer() {
 
 func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+	pendingCopy := m.copyMode.prefix
+	if pendingCopy {
+		m.setStatus("")
+	}
 
 	if m.modal == modalSectionEditor && m.sectionEditor.saving && key != "ctrl+c" {
 		return m, nil
@@ -2295,6 +2357,25 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	if m.triageMode {
 		return m.handleTriageKey(msg)
+	}
+
+	if m.copyKey != "" && !m.sidebarFiltering {
+		first, second, chord := strings.Cut(m.copyKey, " ")
+		if pendingCopy {
+			switch key {
+			case second:
+				return m, m.openTranscript()
+			case "esc":
+				return m, nil
+			}
+		} else if key == first {
+			if !chord {
+				return m, m.openTranscript()
+			}
+			cmd := m.setStatus(first + "  " + second + " copy · Esc cancel")
+			m.copyMode.prefix = true
+			return m, cmd
+		}
 	}
 
 	// Global shortcuts available even while composing.
@@ -2363,6 +2444,12 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.acceptComposerAutocomplete()
 				return m, nil
 			}
+		}
+		if m.vim.enabled && m.vimKey(key) {
+			// Reposition the viewport after direct cursor and selection changes.
+			var cmd tea.Cmd
+			m.composer, cmd = m.composer.Update(tea.KeyPressMsg{})
+			return m, cmd
 		}
 		switch key {
 		case "esc":
@@ -3429,7 +3516,7 @@ func (m *Model) View() tea.View {
 			m.renderTimelinePane(sw, timelineW, bodyHeight),
 			m.renderThreadPane(sw+timelineW, threadW, bodyHeight),
 		)
-	} else if m.threadOpen {
+	} else if m.threadOpen && (m.copyMode.active == nil || m.copyMode.active.thread) {
 		m.threadRect = clickRect{x1: sw, y1: 0, x2: sw + contentWidth, y2: bodyHeight}
 		centerPane = m.renderThreadPane(sw, contentWidth, bodyHeight)
 	} else {
@@ -3452,6 +3539,9 @@ func (m *Model) View() tea.View {
 	if m.sel.active {
 		frame = strings.Join(applySelectionHighlight(frameLines, m.sel), "\n")
 	}
+	if t := m.copyMode.active; t != nil && t.action != nil {
+		frame = m.overlaySelectionPrompt(frame, t)
+	}
 
 	v.SetContent(frame)
 	if len(m.frameImages) > 0 {
@@ -3472,6 +3562,9 @@ func clampLines(s string, maxLines int) string {
 }
 
 func (m *Model) footerText() string {
+	if t := m.copyMode.active; t != nil {
+		return m.transcriptHint(t)
+	}
 	if m.errLine != "" {
 		return m.styles.errorText.Render("ERR: " + sanitizeTerminalText(m.errLine))
 	}
@@ -3494,6 +3587,9 @@ func (m *Model) footerText() string {
 		prefix += m.styles.badgeUnread.Render("⬆ "+m.latestVersion+" available") + " (" + k("U") + " update) · "
 	}
 	navHint := ""
+	if m.copyKey != "" {
+		navHint = k(m.copyKey) + " copy · "
+	}
 	if len(m.navBack) > 0 {
 		navHint += k("b") + " back · "
 	}
@@ -3868,7 +3964,7 @@ func (m *Model) renderTimelinePane(originX, w, h int) string {
 		}
 	}
 	style := m.styles.pane
-	if m.focus == focusTimeline {
+	if (m.copyMode.active == nil && m.focus == focusTimeline) || (m.copyMode.active != nil && !m.copyMode.active.thread) {
 		style = m.styles.paneFocused
 	}
 	return style.Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(body)
@@ -3900,7 +3996,7 @@ func (m *Model) renderThreadPane(originX, w, h int) string {
 		}
 	}
 	style := m.styles.pane
-	if m.focus == focusThread {
+	if (m.copyMode.active == nil && m.focus == focusThread) || (m.copyMode.active != nil && m.copyMode.active.thread) {
 		style = m.styles.paneFocused
 	}
 	return style.Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(body)
@@ -3920,6 +4016,14 @@ func clampLineWidth(line string, maxW int) string {
 }
 
 func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool, lastRead string, originX, paneW, w, maxLines, baseY int, hitY, threadHintY map[int]int, scrollTop *int, manualScroll bool, maxScrollOut *int, cache *msgListCache) string {
+	t := m.copyMode.active
+	if t != nil && t.thread != (cache == &m.threadCache) {
+		t = nil
+	}
+	if t != nil {
+		msgs, selIdx, focused = t.messages, t.selected, true
+		cache, scrollTop, manualScroll = &t.cache, &t.top, true
+	}
 	if len(msgs) == 0 {
 		empty := m.styles.subtle.Render("\n  No messages cached yet. Press `i` to write or `r` to refresh.")
 		if maxScrollOut != nil {
@@ -3940,6 +4044,7 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 			rows int
 		}
 		type renderedEntry struct {
+			copyRows       []cellSpan
 			msgIdx         int
 			dividers       []string
 			body           string
@@ -3957,6 +4062,10 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 
 		for i, msg := range msgs {
 			body := RenderSlackMessage(msg, m.userByID, m.channelByID, &m.styles, w-3)
+			var rows []cellSpan
+			if t != nil {
+				body, rows = t.wrap(i, body, max(1, w-3))
+			}
 			if strings.TrimSpace(body) == "" && len(msg.Files) == 0 && len(msg.Reactions) == 0 {
 				continue
 			}
@@ -4011,6 +4120,9 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 					header += " " + m.styles.subtle.Render("(edited)")
 				}
 				msgBuf.WriteString(header + "\n")
+				if rows != nil {
+					rows = append([]cellSpan{{lo: -1}}, rows...)
+				}
 			}
 
 			if body != "" {
@@ -4070,6 +4182,7 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 			}
 
 			entries = append(entries, renderedEntry{
+				copyRows:       rows,
 				msgIdx:         i,
 				dividers:       divs,
 				body:           m.styles.msgNormal.Render(msgBuf.String()),
@@ -4083,7 +4196,12 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 		spans := make([]msgEntrySpan, 0, len(entries))
 		for ei, e := range entries {
 			if ei > 0 {
-				flat = append(flat, msgLineMeta{line: "", msgIdx: -1})
+				gap := msgLineMeta{msgIdx: -1}
+				if t != nil {
+					p := t.starts[e.msgIdx] - 1
+					gap.copyRow = &cellSpan{p, p}
+				}
+				flat = append(flat, gap)
 			}
 			startLine := len(flat)
 			for _, d := range e.dividers {
@@ -4096,6 +4214,9 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 					line:         l,
 					msgIdx:       e.msgIdx,
 					isThreadHint: isHint,
+				}
+				if pi < len(e.copyRows) && e.copyRows[pi].lo >= 0 {
+					fm.copyRow = &e.copyRows[pi]
 				}
 				if pi == 0 && e.avatarURL != "" {
 					fm.avatarURL = e.avatarURL
@@ -4178,6 +4299,11 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 		top = 0
 	}
 
+	if t != nil {
+		cursor := t.cursorRow(flat)
+		top = max(0, min(maxTop, min(cursor, max(top, cursor-maxLines+1))))
+		t.cursorY = baseY + cursor - top
+	}
 	if !manualScroll {
 		selSpan := spans[selEntryPos]
 		if drawer.limit > 0 && selSpan.end-selSpan.start >= maxLines {
@@ -4221,6 +4347,9 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 	allLines := make([]string, 0, maxLines)
 	for row, fm := range visible {
 		line := fm.line
+		if t != nil && fm.copyRow != nil {
+			line = t.highlight(line, *fm.copyRow)
+		}
 		if focused && fm.msgIdx == selIdx && !fm.isDivider {
 			if strings.HasPrefix(line, "  ") {
 				line = selPrefix + line[2:]
@@ -4325,15 +4454,19 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 	hasContent := strings.TrimSpace(val) != "" || len(m.pendingFiles) > 0
 	isFocused := m.focus == focusComposer
 
+	sendHint, saveHint, draftHint := "Enter sends", "Enter saves", "press Enter to send"
+	if isFocused && m.vim.normal {
+		sendHint, saveHint, draftHint = "i then Enter sends", "i then Enter saves", "i then Enter to send"
+	}
 	var banner string
 	if len(m.pendingFiles) > 0 {
 		names := make([]string, 0, len(m.pendingFiles))
 		for _, fp := range m.pendingFiles {
 			names = append(names, filepath.Base(fp))
 		}
-		banner = m.styles.draftBanner.Render("📎 "+strings.Join(names, ", ")+" — Enter sends · Esc cancels") + "\n"
+		banner = m.styles.draftBanner.Render("📎 "+strings.Join(names, ", ")+" — "+sendHint+" · Esc cancels") + "\n"
 	} else if m.editingTS != "" {
-		banner = m.styles.draftBanner.Render("✏️ Editing message — Enter saves · Esc cancels") + "\n"
+		banner = m.styles.draftBanner.Render("✏️ Editing message — "+saveHint+" · Esc cancels") + "\n"
 	} else if !m.acActive && m.composerEmojiHint() != "" {
 		banner = m.styles.subtle.Render(ansi.Truncate(m.composerEmojiHint(), innerW, "…")) + "\n"
 	} else if m.activeChan != nil {
@@ -4342,7 +4475,7 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 			tts = m.threadTS
 		}
 		if d, ok := m.draftsByKey[m.activeChan.TeamID+"/"+m.activeChan.ID+"/"+tts]; ok && d.Source == "agent" {
-			banner = m.styles.draftBanner.Render("🤖 Agent draft — review & press Enter to send") + "\n"
+			banner = m.styles.draftBanner.Render("🤖 Agent draft — review & "+draftHint) + "\n"
 		}
 	}
 
@@ -4367,6 +4500,12 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 		}
 	}
 	m.composer.SetHeight(taH)
+	if m.copyMode.active != nil {
+		draft := m.composer
+		draft.Blur()
+		hint := m.styles.subtle.Render(ansi.Truncate("Draft paused · q to return", innerW, "…"))
+		return m.styles.composerBox.Width(w).MaxWidth(w).Render(draft.View() + "\n" + hint)
+	}
 
 	// Sleek bottom toolbar inside the composer (like Slack's action bar).
 	leftHints := m.styles.subtle.Render("Alt+E emoji · Ctrl+V paste image · drop files")
@@ -4383,6 +4522,9 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 	toolbar := rightAction
 	if gap >= 2 {
 		toolbar = leftHints + strings.Repeat(" ", gap) + rightAction
+	}
+	if isFocused && m.vim.enabled {
+		toolbar = m.styles.subtle.Render(m.vim.hint())
 	}
 	toolbar = ansi.Truncate(toolbar, innerW, "…")
 
@@ -4674,7 +4816,15 @@ func (m *Model) renderModal() string {
 
 // Run launches the Bubble Tea v2 program (Ultraviolet double-buffered framebuffer + DEC 2026 sync).
 func Run(opts Options) error {
+	copyKey := strings.ToLower(strings.TrimSpace(os.Getenv("SLACK_REX_COPY_KEY")))
+	if !validCopyKey(copyKey) {
+		return fmt.Errorf("invalid SLACK_REX_COPY_KEY: use a function key or a Ctrl/Alt letter, optionally followed by a letter")
+	}
 	m := NewModel(opts)
+	m.copyKey = copyKey
+	m.copyAction = os.Getenv("SLACK_REX_COPY_ACTION")
+	m.copyActionKeys = strings.Fields(os.Getenv("SLACK_REX_COPY_ACTION_KEYS"))
+	m.vim.enabled = os.Getenv("SLACK_REX_VIM") == "1"
 	defer m.Close()
 	p := tea.NewProgram(m)
 	_, err := p.Run()
