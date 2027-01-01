@@ -364,6 +364,8 @@ type Model struct {
 
 	composer               textarea.Model
 	vim                    vimComposer
+	copyKey                string
+	copyMode               transcriptCopy
 	sectionEditor          sectionEditor
 	modalInput             textinput.Model
 	switcherIdx            int
@@ -693,6 +695,7 @@ func (m *Model) setStatus(text string) tea.Cmd {
 }
 
 func (m *Model) setStatusRendered(rendered string) tea.Cmd {
+	m.copyMode.prefix = false
 	m.statusLine = rendered
 	m.statusSeq++
 	if rendered == "" {
@@ -794,6 +797,9 @@ func (m *Model) isActiveChannel(teamID, channelID string) bool {
 // Only explicit navigation may call this: async load results must never change the
 // destination, or a late response could redirect a message the user is typing.
 func (m *Model) openConversation(ch store.Channel, threadTS string) {
+	if m.activeKey() != conversationKey(ch.TeamID, ch.ID, threadTS) {
+		m.copyMode = transcriptCopy{}
+	}
 	// Unsent text and staged files stay with the conversation they were meant for.
 	m.stashComposer()
 	m.activeChan = &ch
@@ -1154,6 +1160,7 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case clearStatusMsg:
 		if msg.seq == m.statusSeq {
 			m.statusLine = ""
+			m.copyMode.prefix = false
 		}
 		return m, nil
 
@@ -1569,6 +1576,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, tea.Batch(cmds...)
+
+	case copyResult:
+		return m, m.finishCopy(msg)
 
 	case editorFinishedMsg:
 		if msg.err != nil {
@@ -2237,6 +2247,9 @@ func (m *Model) setFocus(f focusArea) {
 		m.vim = vimComposer{enabled: true}
 		if f == focusComposer {
 			m.vim.insertStart = m.vimSnapshot()
+			if reg := m.copyMode.last; reg.key == m.activeKey() {
+				m.vim.register, m.vim.linewise = reg.Text, reg.Linewise
+			}
 		}
 	}
 	m.focus = f
@@ -2288,6 +2301,10 @@ func (m *Model) loadDraftIntoComposer() {
 
 func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+	pendingCopy := m.copyMode.prefix
+	if pendingCopy {
+		m.setStatus("")
+	}
 
 	if m.modal == modalSectionEditor && m.sectionEditor.saving && key != "ctrl+c" {
 		return m, nil
@@ -2307,6 +2324,25 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	if m.triageMode {
 		return m.handleTriageKey(msg)
+	}
+
+	if m.copyKey != "" && !m.sidebarFiltering {
+		first, second, chord := strings.Cut(m.copyKey, " ")
+		if pendingCopy {
+			switch key {
+			case second:
+				return m, m.openTranscript()
+			case "esc":
+				return m, nil
+			}
+		} else if key == first {
+			if !chord {
+				return m, m.openTranscript()
+			}
+			cmd := m.setStatus(first + "  " + second + " copy · Esc cancel")
+			m.copyMode.prefix = true
+			return m, cmd
+		}
 	}
 
 	// Global shortcuts available even while composing.
@@ -3512,6 +3548,9 @@ func (m *Model) footerText() string {
 		prefix += m.styles.badgeUnread.Render("⬆ "+m.latestVersion+" available") + " (" + k("U") + " update) · "
 	}
 	navHint := ""
+	if m.copyKey != "" {
+		navHint = k(m.copyKey) + " copy · "
+	}
 	if len(m.navBack) > 0 {
 		navHint += k("b") + " back · "
 	}
@@ -4699,7 +4738,12 @@ func (m *Model) renderModal() string {
 
 // Run launches the Bubble Tea v2 program (Ultraviolet double-buffered framebuffer + DEC 2026 sync).
 func Run(opts Options) error {
+	copyKey := strings.ToLower(strings.TrimSpace(os.Getenv("SLACK_REX_COPY_KEY")))
+	if !validCopyKey(copyKey) {
+		return fmt.Errorf("invalid SLACK_REX_COPY_KEY: use a function key or a Ctrl/Alt letter, optionally followed by a letter")
+	}
 	m := NewModel(opts)
+	m.copyKey = copyKey
 	m.vim.enabled = os.Getenv("SLACK_REX_VIM") == "1"
 	defer m.Close()
 	p := tea.NewProgram(m)

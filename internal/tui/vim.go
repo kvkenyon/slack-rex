@@ -195,6 +195,20 @@ func (m *Model) vimKey(key string) bool {
 		return true
 	}
 
+	if v.pending == `"` && isNamedRegister(key) {
+		v.pending += strings.ToLower(key)
+		return true
+	}
+	if strings.HasPrefix(v.pending, `"`) && len(v.pending) == 2 {
+		reg := m.copyMode.named[v.pending[1]]
+		v.pending = ""
+		if (key != "p" && key != "P") || reg.Text == "" || reg.key != m.activeKey() {
+			return true
+		}
+		saved, linewise := v.register, v.linewise
+		defer func() { v.register, v.linewise = saved, linewise }()
+		v.register, v.linewise = reg.Text, reg.Linewise
+	}
 	key, v.pending = v.pending+key, ""
 	cut := func(start, end int) {
 		if start < end {
@@ -204,6 +218,10 @@ func (m *Model) vimKey(key string) bool {
 		}
 	}
 	switch key {
+	case `"`:
+		if m.copyKey != "" {
+			v.pending = key
+		}
 	case "g", "d", "c", "y", "di", "ci":
 		v.pending = key
 	case "h", "j", "k", "l":

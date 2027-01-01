@@ -187,6 +187,32 @@ Only Insert mode submits with `Enter`. `Alt+Enter` inserts a newline.
 The draft's undo history and private yank register clear when you leave the
 composer. `Ctrl+E` still opens `$EDITOR`.
 
+### Optional transcript copy mode
+
+Set `SLACK_REX_COPY_KEY` to choose a shortcut. It has **no default**. Use
+`f1`–`f12`, `ctrl+` or `alt+` followed by a letter (except `ctrl+c`), with
+an optional second letter separated by a space. Pick an unused shortcut:
+it takes precedence over other bindings in the timeline and composer.
+For example, try either of these with `nvim` on your `PATH`:
+
+```sh
+SLACK_REX_COPY_KEY=f6 slack-rex --demo
+SLACK_REX_COPY_KEY='ctrl+g y' SLACK_REX_VIM=1 slack-rex --demo
+```
+
+The shortcut opens the loaded conversation or thread in a read-only Neovim
+buffer at the selected message. It uses clean settings, without plugins,
+modelines, swap files or persistent history. Slack resumes when you exit.
+
+- Search with `/`, select with `v`, `V` or `Ctrl+V`, then `y` or `Enter` to
+  copy and return. Press `q` in Normal mode to cancel.
+- Use `yi(`, `yip`, `yt:` or `3yy` directly. In pipe-delimited tables with
+  outer pipes, `yit` copies the cell and `yat` copies the row as TSV.
+- Ordinary yanks go to the clipboard. With `SLACK_REX_VIM=1`, you can also
+  paste with `p` in the composer's Normal mode. `"ayi(` saves to register
+  `a` without changing the clipboard, `"Ayi(` appends, and `"ap` pastes.
+  Transcript registers clear when you change conversations or threads.
+
 ### Global Rex Shortcuts (from *any* Rex pane)
 
 | Shortcut | Action |
