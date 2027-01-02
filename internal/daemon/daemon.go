@@ -70,6 +70,8 @@ type Daemon struct {
 	markQueue     map[string]*pendingMark
 	missingUsers  map[string]time.Time
 	presence      map[string]string // teamID+"/"+userID -> "active" | "away"
+	lastUse       time.Time         // last user input reported by a TUI
+	presenceWake  chan struct{}
 	latestVersion string
 	updateURL     string
 	embedder      embed.Provider
@@ -92,6 +94,7 @@ func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.
 		markQueue:    make(map[string]*pendingMark),
 		missingUsers: make(map[string]time.Time),
 		presence:     make(map[string]string),
+		presenceWake: make(chan struct{}, 1),
 	}
 	d.rpcServer = rpc.NewServer(paths.SocketPath, d.handleRPC)
 	for _, mode := range []config.AgentPermissions{
@@ -147,6 +150,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	// Watch timed Zen / Focus Mode expiry so notifications resume and a single summary fires.
 	go d.runZenWatcher(runCtx)
+
+	go d.runPresence(runCtx)
 
 	// Periodic GitHub release check (for live update notifications & optional auto-update).
 	if os.Getenv("SLACK_REX_NO_UPDATE_CHECK") == "" && !version.IsDev() {
@@ -447,13 +452,9 @@ func (d *Daemon) syncWorkspace(ctx context.Context, rt *workspaceRuntime) {
 		d.hydrateMissingUsers(ctx, rt.creds.TeamID, dmUserIDs)
 	}
 
-	// Mark self active and subscribe to real-time WebSocket presence for DM partners & workspace users.
-	if rt.creds.UserID != "" {
-		d.mu.Lock()
-		d.presence[rt.creds.TeamID+"/"+rt.creds.UserID] = "active"
-		d.mu.Unlock()
-	}
-	subIDs := append([]string(nil), dmUserIDs...)
+	// Subscribe to real-time WebSocket presence for self, DM partners & workspace users.
+	// Self goes first because the subscription is capped.
+	subIDs := append([]string{rt.creds.UserID}, dmUserIDs...)
 	if cachedUsers, uerr := d.store.ListUsers(rt.creds.TeamID); uerr == nil {
 		for _, u := range cachedUsers {
 			if !u.IsBot && !u.Deleted {
@@ -565,6 +566,7 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 			}
 		}
 		d.mu.Unlock()
+		d.wakePresence()
 		d.rpcServer.Broadcast(rpc.Event{Type: ev.Type, TeamID: ev.TeamID})
 		d.rpcServer.Broadcast(rpc.Event{Type: "sections_changed", TeamID: ev.TeamID})
 
@@ -1020,6 +1022,7 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 				UserID:    rt.creds.UserID,
 				Connected: rt.connected,
 				AuthError: rt.authErr,
+				Presence:  d.presence[rt.creds.TeamID+"/"+rt.creds.UserID],
 			})
 		}
 		latestVer := d.latestVersion
@@ -1055,6 +1058,10 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 				stopFn()
 			}()
 		}
+		return map[string]bool{"ok": true}, nil
+
+	case "activity":
+		d.noteUse(time.Now())
 		return map[string]bool{"ok": true}, nil
 
 	case "navigate":
@@ -1164,7 +1171,10 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		return cfgCopy, nil
 
 	case "config_set":
-		var nextCfg config.Config
+		// A TUI still running from before an upgrade omits settings it doesn't know. Keep those.
+		d.mu.RLock()
+		nextCfg := config.Config{PresenceMode: d.cfg.PresenceMode, PresenceIdleM: d.cfg.PresenceIdleM}
+		d.mu.RUnlock()
 		if err := json.Unmarshal(raw, &nextCfg); err != nil {
 			return nil, err
 		}
@@ -1184,6 +1194,7 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		d.cfg = nextCfg
 		d.mu.Unlock()
+		d.wakePresence()
 		d.resetEmbedderCache()
 		if err := config.Save(d.paths.ConfigPath, nextCfg); err != nil {
 			return nil, err
@@ -1246,6 +1257,18 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		d.mu.RUnlock()
 		return out, nil
+
+	case "cached_messages":
+		// A preview uses exact IDs from the sidebar. Do not resolve names,
+		// fetch stale history, or hydrate users on this path.
+		var p rpc.MessagesParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if p.TeamID == "" || p.Channel == "" {
+			return nil, fmt.Errorf("channel preview requires workspace and channel IDs")
+		}
+		return d.store.ListMessages(p.TeamID, p.Channel, 60)
 
 	case "messages":
 		var p rpc.MessagesParams

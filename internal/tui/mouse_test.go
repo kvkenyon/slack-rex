@@ -54,6 +54,10 @@ func TestMouseClickingAcrossUI(t *testing.T) {
 	if m.activeChan == nil || m.activeChan.ID != "C1" {
 		t.Fatalf("clicking #eng should activate C1, got %+v", m.activeChan)
 	}
+	// The clickable message must belong to #eng, not the DM we just left.
+	m.Update(messagesLoadedMsg{seq: m.channelSeq, channel: *m.activeChan, messages: []store.Message{
+		{TeamID: "T1", ChannelID: "C1", TS: "1700000003.000100", Text: "Channel message"},
+	}})
 	_ = m.View()
 
 	// 3. Click composer box -> focuses composer

@@ -50,7 +50,7 @@ func TestSearchEnterSelectsMatchingMessage(t *testing.T) {
 		t.Fatalf("expected pending jump to %s, got %+v", hit.TS, m.pendingJump)
 	}
 
-	m.Update(messagesLoadedMsg{channel: store.Channel{TeamID: "T1", ID: "C1", Kind: "channel"}, messages: history})
+	m.Update(messagesLoadedMsg{seq: m.channelSeq, channel: store.Channel{TeamID: "T1", ID: "C1", Kind: "channel"}, messages: history})
 	if m.msgIdx != 12 {
 		t.Fatalf("expected selected message index 12 (the hit), got %d", m.msgIdx)
 	}
@@ -75,7 +75,7 @@ func TestSearchEnterSelectsMatchingMessage(t *testing.T) {
 
 	// A live reload of the same channel (one new message) keeps the hit selected.
 	reloaded := append(append([]store.Message{}, history[1:]...), store.Message{TeamID: "T1", ChannelID: "C1", TS: "1700099999.000100", Text: "new"})
-	m.Update(messagesLoadedMsg{channel: store.Channel{TeamID: "T1", ID: "C1", Kind: "channel"}, messages: reloaded})
+	m.Update(messagesLoadedMsg{seq: m.channelSeq, channel: store.Channel{TeamID: "T1", ID: "C1", Kind: "channel"}, messages: reloaded})
 	if got := m.messages[m.msgIdx].TS; got != hit.TS {
 		t.Fatalf("reload moved selection off the hit: got %s want %s", got, hit.TS)
 	}
@@ -88,7 +88,7 @@ func TestSearchEnterOnThreadReplyOpensThreadAndSelectsReply(t *testing.T) {
 	m := searchJumpModel(t, []store.Message{reply})
 
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	m.Update(messagesLoadedMsg{channel: store.Channel{TeamID: "T1", ID: "C1", Kind: "channel"}, messages: history})
+	m.Update(messagesLoadedMsg{seq: m.channelSeq, channel: store.Channel{TeamID: "T1", ID: "C1", Kind: "channel"}, messages: history})
 	if m.msgIdx != 5 {
 		t.Fatalf("expected thread parent (index 5) selected in timeline, got %d", m.msgIdx)
 	}

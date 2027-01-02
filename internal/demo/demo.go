@@ -440,6 +440,16 @@ func (s *Server) handleRPC(_ context.Context, method string, raw json.RawMessage
 		_ = json.Unmarshal(raw, &p)
 		return s.store.ListUnreadThreads(p.TeamID, p.IncludeMuted)
 
+	case "cached_messages":
+		var p rpc.MessagesParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if p.TeamID == "" || p.Channel == "" {
+			return nil, fmt.Errorf("channel preview requires workspace and channel IDs")
+		}
+		return s.store.ListMessages(p.TeamID, p.Channel, 60)
+
 	case "messages":
 		var p rpc.MessagesParams
 		if err := json.Unmarshal(raw, &p); err != nil {

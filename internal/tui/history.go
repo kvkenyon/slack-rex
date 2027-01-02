@@ -28,6 +28,7 @@ type olderHistory struct {
 }
 
 type olderMessagesMsg struct {
+	seq               uint64
 	teamID, channelID string
 	before            string
 	messages          []store.Message
@@ -65,7 +66,7 @@ func (m *Model) loadOlderCmd(atTop bool) tea.Cmd {
 		return nil
 	}
 	m.older.loadingBefore = first.TS
-	client, parent := m.client, m.ctx
+	client, parent, seq := m.client, m.ctx, m.channelSeq
 	return tea.Batch(m.setStatus("Loading older messages…"), func() tea.Msg {
 		ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 		defer cancel()
@@ -77,7 +78,7 @@ func (m *Model) loadOlderCmd(atTop bool) tea.Cmd {
 			Limit:   olderPageSize,
 		}, &res)
 		return olderMessagesMsg{
-			teamID: first.TeamID, channelID: first.ChannelID, before: first.TS,
+			seq: seq, teamID: first.TeamID, channelID: first.ChannelID, before: first.TS,
 			messages: res.Messages, hasMore: res.HasMore, err: err,
 		}
 	})
@@ -85,7 +86,7 @@ func (m *Model) loadOlderCmd(atTop bool) tea.Cmd {
 
 // addOlderMessages puts a loaded page above the timeline without moving what is on screen.
 func (m *Model) addOlderMessages(msg olderMessagesMsg) tea.Cmd {
-	if msg.teamID != m.older.teamID || msg.channelID != m.older.channelID || msg.before != m.older.loadingBefore {
+	if msg.seq != m.channelSeq || msg.teamID != m.older.teamID || msg.channelID != m.older.channelID || msg.before != m.older.loadingBefore {
 		return nil
 	}
 	m.older.loadingBefore = ""

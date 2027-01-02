@@ -86,6 +86,25 @@ func TestDemoServerOfflineLifecycle(t *testing.T) {
 	}
 }
 
+func TestDemoCachedMessagesRequiresBothIDs(t *testing.T) {
+	srv, err := Start(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	cl := rpc.NewClient(srv.SocketPath())
+	var msgs []store.Message
+	for _, p := range []rpc.MessagesParams{{TeamID: demoTeamID}, {Channel: "C01DEPLOY"}} {
+		if err := cl.Call(t.Context(), "cached_messages", p, &msgs); err == nil {
+			t.Errorf("accepted incomplete preview request: %+v", p)
+		}
+	}
+	p := rpc.MessagesParams{TeamID: demoTeamID, Channel: "C01DEPLOY"}
+	if err := cl.Call(t.Context(), "cached_messages", p, &msgs); err != nil || len(msgs) == 0 {
+		t.Fatalf("preview: %d messages, err=%v", len(msgs), err)
+	}
+}
+
 func TestDemoMessagesBeforeDefaultLimit(t *testing.T) {
 	ctx := context.Background()
 	srv, err := Start(ctx)

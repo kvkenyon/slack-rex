@@ -419,7 +419,7 @@ func TestNavigationBackAndForwardFromSearchJump(t *testing.T) {
 	m.searchIdx = 0
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	// Simulate messagesLoadedMsg arriving for #general.
-	m.Update(messagesLoadedMsg{channel: gen, messages: []store.Message{{TeamID: "T1", ChannelID: "C_GEN", TS: "1700000099.000100", Text: "deploy"}}})
+	m.Update(messagesLoadedMsg{seq: m.channelSeq, channel: gen, messages: []store.Message{{TeamID: "T1", ChannelID: "C_GEN", TS: "1700000099.000100", Text: "deploy"}}})
 	if m.activeChan == nil || m.activeChan.ID != "C_GEN" {
 		t.Fatalf("expected activeChan C_GEN after search jump, got %+v", m.activeChan)
 	}

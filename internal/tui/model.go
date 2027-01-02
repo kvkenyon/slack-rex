@@ -141,7 +141,13 @@ type (
 		teamID   string
 		presence map[string]string
 	}
+	channelPreviewMsg struct {
+		seq           uint64
+		team, channel string
+		messages      []store.Message
+	}
 	messagesLoadedMsg struct {
+		seq      uint64
 		channel  store.Channel
 		messages []store.Message
 		from     string // ts the messages are complete from; empty means the first one
@@ -315,6 +321,7 @@ type Model struct {
 	channelByID          map[string]store.Channel
 	userByID             map[string]store.User
 	presenceByUser       map[string]string
+	useReportedAt        time.Time // when user input was last reported to the daemon
 	inbox                []store.InboxItem
 	unreadThreads        []store.UnreadThread
 	unreadThreadByKey    map[string]store.UnreadThread
@@ -361,6 +368,8 @@ type Model struct {
 	emojiImgLoading map[string]bool
 	nextImageID     uint32
 	refreshedChans  map[string]bool
+	channelSeq      uint64
+	loadingChannel  bool
 
 	composer               textarea.Model
 	vim                    vimComposer
@@ -796,6 +805,19 @@ func (m *Model) isActiveChannel(teamID, channelID string) bool {
 func (m *Model) openConversation(ch store.Channel, threadTS string) {
 	// Unsent text and staged files stay with the conversation they were meant for.
 	m.stashComposer()
+	if m.activeChan == nil || m.activeChan.TeamID != ch.TeamID || m.activeChan.ID != ch.ID {
+		// Never show the previous conversation under the new heading.
+		m.channelSeq++
+		m.loadingChannel = true
+		m.older = olderHistory{}
+		m.timelineCache.anchor = scrollAnchor{}
+		m.messages, m.threadMsgs = nil, nil
+		m.msgIdx, m.threadIdx = 0, 0
+		m.timelineScroll, m.timelineManualScroll = -1, false
+		m.threadScroll, m.threadManualScroll = -1, false
+		m.typingNotice, m.typingChanID, m.typingUserID = "", "", ""
+		m.msgCacheRev++
+	}
 	m.activeChan = &ch
 	m.threadOpen = threadTS != ""
 	m.threadTS = threadTS
@@ -868,8 +890,8 @@ func (m *Model) fetchMessagesCmd(teamID, channel string, refresh bool, around st
 			through = m.messages[0].TS // the user is reading back, so keep all of it
 		}
 	}
-	client, parent := m.client, m.ctx
-	return func() tea.Msg {
+	client, parent, seq := m.client, m.ctx, m.channelSeq
+	fetch := func() tea.Msg {
 		ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 		defer cancel()
 		var res rpc.MessagesResult
@@ -887,8 +909,22 @@ func (m *Model) fetchMessagesCmd(teamID, channel string, refresh bool, around st
 		} else if through != "" {
 			res.Messages, from = extendBack(ctx, client.Call, res.Channel, res.Messages, through)
 		}
-		return messagesLoadedMsg{channel: res.Channel, messages: res.Messages, from: from, err: err}
+		return messagesLoadedMsg{seq: seq, channel: res.Channel, messages: res.Messages, from: from, err: err}
 	}
+	if !m.loadingChannel || teamID == "" || channel == "" || around != "" || m.threadOpen {
+		return fetch
+	}
+	preview := func() tea.Msg {
+		ctx, cancel := context.WithTimeout(parent, time.Second)
+		defer cancel()
+		var msgs []store.Message
+		params := rpc.MessagesParams{TeamID: teamID, Channel: channel}
+		if err := client.Call(ctx, "cached_messages", params, &msgs); err != nil || len(msgs) == 0 {
+			return nil // Older daemon or cache miss: normal history is already in flight.
+		}
+		return channelPreviewMsg{seq: seq, team: teamID, channel: channel, messages: msgs}
+	}
+	return tea.Batch(preview, fetch)
 }
 
 func (m *Model) loadThreadCmd(teamID, channel, threadTS string, refresh bool) tea.Cmd {
@@ -1098,6 +1134,7 @@ func (m *Model) syncOSCStatus() {
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	model, cmd := m.update(msg)
+	cmd = tea.Batch(cmd, m.reportUseCmd(msg))
 	if m.drawer != nil && !m.drawer.matches(m) {
 		m.drawer = nil
 	}
@@ -1107,6 +1144,28 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = tea.Batch(cmd, m.setError("Could not save sidebar preferences: "+err.Error()))
 	}
 	return model, cmd
+}
+
+// reportUseCmd tells the daemon the user is at the keyboard, so Slack can show them as active.
+func (m *Model) reportUseCmd(msg tea.Msg) tea.Cmd {
+	switch msg.(type) {
+	case tea.KeyPressMsg, tea.MouseClickMsg, tea.MouseWheelMsg, tea.PasteMsg:
+	default:
+		return nil
+	}
+	now := time.Now().Round(0)        // wall clock, so the first input after sleep is reported
+	since := now.Sub(m.useReportedAt) // negative if the clock was set back
+	if m.client == nil || (since >= 0 && since < useReportInterval) {
+		return nil
+	}
+	m.useReportedAt = now
+	client, parent := m.client, m.ctx
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		defer cancel()
+		_ = client.Call(ctx, "activity", nil, nil) // an older daemon doesn't know this method
+		return nil
+	}
 }
 
 func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1342,10 +1401,22 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(cmds...)
 
+	case channelPreviewMsg:
+		// The same channel ID can appear in multiple workspaces. A round trip
+		// back to that channel also starts a new visit.
+		if m.loadingChannel && msg.seq == m.channelSeq && m.activeChan != nil &&
+			m.activeChan.TeamID == msg.team && m.activeChan.ID == msg.channel && len(m.messages) == 0 {
+			m.messages = msg.messages
+			m.msgIdx = len(msg.messages) - 1
+			m.msgCacheRev++
+		}
+		return m, nil
+
 	case messagesLoadedMsg:
-		if m.activeChan != nil && !m.isActiveChannel(msg.channel.TeamID, msg.channel.ID) {
+		if msg.seq != m.channelSeq || (m.activeChan != nil && !m.isActiveChannel(msg.channel.TeamID, msg.channel.ID)) {
 			return m, nil // late response for a channel the user has already left
 		}
+		m.loadingChannel = false
 		if msg.err != nil {
 			m.errLine = msg.err.Error()
 			m.pendingJump = nil
@@ -3838,6 +3909,9 @@ func (m *Model) renderTimelinePane(originX, w, h int) string {
 	title := "Select a conversation (Ctrl+K)"
 	if m.activeChan != nil {
 		title = m.styles.header.Render(sanitizeTerminalText(m.activeChan.DisplayName))
+		if m.loadingChannel && len(m.messages) > 0 {
+			title += m.styles.subtle.Render("  cached · refreshing")
+		}
 		if m.activeChan.IsMuted {
 			title += " " + m.styles.subtle.Render("🔇 muted")
 		}
@@ -3940,6 +4014,9 @@ func clampLineWidth(line string, maxW int) string {
 func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool, lastRead string, originX, paneW, w, maxLines, baseY int, hitY, threadHintY map[int]int, scrollTop *int, manualScroll bool, maxScrollOut *int, cache *msgListCache) string {
 	if len(msgs) == 0 {
 		empty := m.styles.subtle.Render("\n  No messages cached yet. Press `i` to write or `r` to refresh.")
+		if m.loadingChannel && cache == &m.timelineCache {
+			empty = m.styles.subtle.Render("\n  Loading messages…")
+		}
 		if maxScrollOut != nil {
 			*maxScrollOut = 0
 		}

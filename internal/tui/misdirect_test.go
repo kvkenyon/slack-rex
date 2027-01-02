@@ -88,7 +88,7 @@ func TestSwitchingChannelReplacesComposerImmediately(t *testing.T) {
 func TestStaleTimelineIsNotActionable(t *testing.T) {
 	m := misdirectModel(misdirectDM)
 	m.Update(messagesLoadedMsg{channel: misdirectDM, messages: []store.Message{misdirectMsg("D1", "1.0", "alice")}})
-	m.openConversation(misdirectPublic, "") // D1's history still on screen until C1 loads
+	m.openConversation(misdirectPublic, "") // C1's history hasn't arrived yet.
 	if sel := m.selectedMessage(); sel != nil {
 		t.Fatalf("message from %s selectable in C1", sel.ChannelID)
 	}

@@ -52,6 +52,7 @@ type WorkspaceStatus struct {
 	UserID    string `json:"user_id"`
 	Connected bool   `json:"connected"`
 	AuthError string `json:"auth_error,omitempty"`
+	Presence  string `json:"presence,omitempty"` // how Slack shows the user: "active" | "away" | "" if not reported yet
 }
 
 // InboxParams filters inbox queries.

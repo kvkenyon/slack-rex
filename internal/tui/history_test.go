@@ -31,6 +31,8 @@ func (h *historyRPC) Call(_ context.Context, method string, params, dst any) err
 	ch := store.Channel{TeamID: "T1", ID: "C1", DisplayName: "#eng", Kind: "channel"}
 	var out any
 	switch method {
+	case "cached_messages":
+		out = h.msgs[max(0, len(h.msgs)-60):]
 	case "messages":
 		var p rpc.MessagesParams
 		_ = json.Unmarshal(raw, &p)
@@ -68,7 +70,9 @@ func historyModel(t *testing.T, n int) (*Model, *historyRPC) {
 	h := &historyRPC{msgs: channelHistory(n)}
 	m.client = h
 	m.openConversation(store.Channel{TeamID: "T1", ID: "C1", DisplayName: "#eng", Kind: "channel"}, "")
-	m.Update(m.loadMessagesCmd("T1", "C1", false)())
+	for _, cmd := range m.loadMessagesCmd("T1", "C1", false)().(tea.BatchMsg) {
+		m.Update(cmd())
+	}
 	m.View()
 	return m, h
 }
@@ -209,7 +213,7 @@ func TestLateOlderPageIsIgnoredInAnotherChannel(t *testing.T) {
 	page := pageLoad(t, press(m, 'g'))
 	m.openConversation(store.Channel{TeamID: "T1", ID: "C2", DisplayName: "#ops", Kind: "channel"}, "")
 	other := []store.Message{{TeamID: "T1", ChannelID: "C2", TS: "1700000001.000100", Text: "ops"}}
-	m.Update(messagesLoadedMsg{channel: *m.activeChan, messages: other})
+	m.Update(messagesLoadedMsg{seq: m.channelSeq, channel: *m.activeChan, messages: other})
 	m.Update(page)
 	if len(m.messages) != 1 {
 		t.Fatalf("another channel's page was added: %d messages", len(m.messages))
