@@ -45,6 +45,11 @@ func TestClientEndpointsAndAuthHeaders(t *testing.T) {
 				"channels": []map[string]any{{"id": "C1", "has_unreads": true, "mention_count": 2, "latest": "1700.1"}},
 				"ims":      []map[string]any{{"id": "D1", "dm_count": 1, "latest": "1700.2"}},
 			})
+		case "/chat.getPermalink":
+			if r.FormValue("channel") != "C1" || r.FormValue("message_ts") != "1700.2" {
+				t.Error("expected reply timestamp")
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "permalink": "https://acme.slack.com/archives/C1/p17002?thread_ts=1700.1&cid=C1"})
 		case "/chat.postMessage":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true, "channel": "C1", "ts": "1700.5",
@@ -79,6 +84,11 @@ func TestClientEndpointsAndAuthHeaders(t *testing.T) {
 	counts, err := cl.ClientCounts(ctx)
 	if err != nil || len(counts.Channels) != 1 || counts.Channels[0].MentionCount != 2 || len(counts.IMs) != 1 {
 		t.Fatalf("ClientCounts: %+v err=%v", counts, err)
+	}
+
+	link, err := cl.MessagePermalink(ctx, "C1", "1700.2")
+	if err != nil || link != "https://acme.slack.com/archives/C1/p17002?thread_ts=1700.1&cid=C1" {
+		t.Fatalf("reply link %q: %v", link, err)
 	}
 
 	msg, err := cl.PostMessage(ctx, "C1", "hello rex", "", false)

@@ -85,3 +85,52 @@ func TestRenderAttachmentMentionInRichText(t *testing.T) {
 		t.Fatalf("expected OSC 8 hyperlink URL in raw output: %q", raw)
 	}
 }
+
+func TestNestedOrderedLists(t *testing.T) {
+	msg := store.Message{Blocks: []json.RawMessage{json.RawMessage(`{"type":"rich_text","elements":[
+		{"type":"rich_text_list","style":"ordered","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Lorem"}]}]},
+		{"type":"rich_text_list","style":"ordered","indent":1,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Ipsum"}]}]},
+		{"type":"rich_text_list","style":"ordered","indent":1,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Dolores"}]}]},
+		{"type":"rich_text_list","style":"ordered","indent":2,"elements":[
+			{"type":"rich_text_section","elements":[{"type":"text","text":"Causa"}]},
+			{"type":"rich_text_section","elements":[{"type":"text","text":"Effect"}]}]},
+		{"type":"rich_text_list","style":"ordered","indent":1,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Resume"}]}]},
+		{"type":"rich_text_list","style":"ordered","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Next"}]}]},
+		{"type":"rich_text_list","style":"ordered","indent":1,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Restart"}]}]},
+		{"type":"rich_text_list","style":"ordered","indent":1,"offset":26,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Offset"}]}]},
+		{"type":"rich_text_list","style":"ordered","indent":2,"offset":3,"elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Fourth"}]}]},
+		{"type":"rich_text_list","style":"bullet","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Bullet"}]}]},
+		{"type":"rich_text_list","style":"ordered","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Fresh"}]}]}
+	]}`)}}
+	lines := strings.Split(ansi.Strip(RenderSlackMessage(msg, nil, nil, nil, 60)), "\n")
+	for i := range lines {
+		lines[i] = strings.TrimRight(lines[i], " ")
+	}
+	want := `1. Lorem
+  a. Ipsum
+  b. Dolores
+    i. Causa
+    ii. Effect
+  c. Resume
+2. Next
+  a. Restart
+  aa. Offset
+    iv. Fourth
+• Bullet
+1. Fresh`
+	if got := strings.Join(lines, "\n"); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestOrderedListContinuationAndReset(t *testing.T) {
+	st := defaultStyles()
+	item := json.RawMessage(`{"type":"rich_text_list","style":"ordered","indent":1,"elements":[
+		{"type":"rich_text_section","elements":[{"type":"text","text":"one two three four"}]}
+	]}`)
+	paragraph := json.RawMessage(`{"type":"rich_text_section","elements":[{"type":"text","text":"Break"}]}`)
+	got := ansi.Strip(renderRichTextBlock([]json.RawMessage{item, paragraph, item}, nil, nil, &st, 20))
+	if strings.Count(got, "  a. one two three  \n     four") != 2 {
+		t.Fatalf("expected both lists to start at a with aligned continuation lines, got %q", got)
+	}
+}

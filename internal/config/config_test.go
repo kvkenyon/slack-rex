@@ -88,3 +88,22 @@ func TestEnsureDirsTightensExistingPermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestPresenceSettingsLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	load := func(body string) (Config, error) {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	cfg, err := load(`{"notify_dms":true}`)
+	if err != nil || cfg.PresenceMode != PresenceInUse || cfg.PresenceIdleMinutes() != 10 {
+		t.Fatalf("config without presence settings: mode %q, idle %d, err %v", cfg.PresenceMode, cfg.PresenceIdleMinutes(), err)
+	}
+	for _, bad := range []string{`{"presence_mode":"allways"}`, `{"presence_idle_m":-1}`} {
+		if _, err := load(bad); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}

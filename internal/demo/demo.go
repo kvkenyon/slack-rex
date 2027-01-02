@@ -232,7 +232,7 @@ func seedDemoWorkspace(st *store.Store) error {
 					Footer: "GitHub Actions · Ed25519 Signed",
 				},
 			},
-			Reactions: []store.Reaction{{Name: "rocket", Count: 4}, {Name: "white_check_mark", Count: 3}},
+			Reactions: []store.Reaction{{Name: "rocket", Count: 4, Users: []string{"U01MAYA", "U01SAM", "U01ELENA", "U01ALEX"}}, {Name: "white_check_mark", Count: 3, Users: []string{"U01MAYA", "U01SAM", "U01ELENA"}}},
 		},
 		{
 			TeamID: demoTeamID, ChannelID: "C01DEPLOY", TS: tsDep2, UserID: "U01MAYA",
@@ -252,14 +252,14 @@ func seedDemoWorkspace(st *store.Store) error {
 					Thumb720:           "https://demo.slack-rex.local/files/deploy-latency.png",
 				},
 			},
-			Reactions: []store.Reaction{{Name: "fire", Count: 5}, {Name: "eyes", Count: 2}},
+			Reactions: []store.Reaction{{Name: "fire", Count: 5, Users: []string{"U01MAYA", "U01SAM", "U01ELENA", "U01ALEX"}}, {Name: "eyes", Count: 2, Users: []string{"U01MAYA", "U01SAM"}}},
 		},
 		{
 			TeamID: demoTeamID, ChannelID: "C01DEPLOY", TS: tsDep3, UserID: "U01SAM",
 			Text:        "<@U01ALEX> canary looks rock solid — zero race warnings and memory stayed flat at 38 MB. Ready to announce in <#C01GENERAL|general>?",
 			ReplyCount:  2,
 			LatestReply: tsDepReply2,
-			Reactions:   []store.Reaction{{Name: "thumbsup", Count: 2}},
+			Reactions:   []store.Reaction{{Name: "thumbsup", Count: 2, Users: []string{"U01MAYA", "U01SAM"}}},
 		},
 		{
 			TeamID: demoTeamID, ChannelID: "C01DEPLOY", TS: tsDepReply1, ThreadTS: tsDep3, UserID: "U01ALEX",
@@ -301,7 +301,7 @@ func seedDemoWorkspace(st *store.Store) error {
 		{
 			TeamID: demoTeamID, ChannelID: "C01ENG", TS: tsEng2, UserID: "U01ELENA",
 			Text:      "Love that MCP connects to `agent.sock` by default so agents can only read & stage drafts:\n```sh\nslack-rex mcp          # read + draft-only over agent.sock\nslack-rex triage       # P0..P3 missed message queue\n```",
-			Reactions: []store.Reaction{{Name: "sparkles", Count: 3}},
+			Reactions: []store.Reaction{{Name: "sparkles", Count: 3, Users: []string{"U01MAYA", "U01SAM", "U01ELENA"}}},
 		},
 		{
 			TeamID: demoTeamID, ChannelID: "C01ENG", TS: tsEng3, UserID: "U01MAYA",
@@ -440,6 +440,16 @@ func (s *Server) handleRPC(_ context.Context, method string, raw json.RawMessage
 		_ = json.Unmarshal(raw, &p)
 		return s.store.ListUnreadThreads(p.TeamID, p.IncludeMuted)
 
+	case "cached_messages":
+		var p rpc.MessagesParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if p.TeamID == "" || p.Channel == "" {
+			return nil, fmt.Errorf("channel preview requires workspace and channel IDs")
+		}
+		return s.store.ListMessages(p.TeamID, p.Channel, 60)
+
 	case "messages":
 		var p rpc.MessagesParams
 		if err := json.Unmarshal(raw, &p); err != nil {
@@ -458,6 +468,25 @@ func (s *Server) handleRPC(_ context.Context, method string, raw json.RawMessage
 			return nil, err
 		}
 		return rpc.MessagesResult{Channel: ch, Messages: msgs}, nil
+
+	case "messages_before":
+		var p rpc.MessagesBeforeParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := s.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		limit := p.Limit
+		if limit <= 0 {
+			limit = 50
+		}
+		msgs, err := s.store.ListMessagesBefore(ch.TeamID, ch.ID, p.Before, "", limit)
+		if err != nil {
+			return nil, err
+		}
+		return rpc.MessagesBeforeResult{Channel: ch, Messages: msgs, HasMore: len(msgs) == limit}, nil
 
 	case "thread":
 		var p rpc.ThreadParams
@@ -545,6 +574,21 @@ func (s *Server) handleRPC(_ context.Context, method string, raw json.RawMessage
 		_ = s.store.DeleteMessage(ch.TeamID, ch.ID, p.TS)
 		s.rpcServer.Broadcast(rpc.Event{Type: "message_deleted", TeamID: ch.TeamID, ChannelID: ch.ID, TS: p.TS})
 		return map[string]bool{"ok": true}, nil
+
+	case "permalink":
+		var p rpc.PermalinkParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := s.store.ResolveChannelExact(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		link := "https://acme-eng.slack.com/archives/" + ch.ID + "/p" + strings.ReplaceAll(p.TS, ".", "")
+		if p.ThreadTS != "" && p.ThreadTS != p.TS {
+			link += "?thread_ts=" + p.ThreadTS + "&cid=" + ch.ID
+		}
+		return link, nil
 
 	case "react":
 		var p rpc.ReactParams

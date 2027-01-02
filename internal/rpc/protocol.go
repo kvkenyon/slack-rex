@@ -52,6 +52,7 @@ type WorkspaceStatus struct {
 	UserID    string `json:"user_id"`
 	Connected bool   `json:"connected"`
 	AuthError string `json:"auth_error,omitempty"`
+	Presence  string `json:"presence,omitempty"` // how Slack shows the user: "active" | "away" | "" if not reported yet
 }
 
 // InboxParams filters inbox queries.
@@ -87,6 +88,23 @@ type MessagesResult struct {
 	Messages []store.Message `json:"messages"`
 }
 
+// MessagesBeforeParams asks for one page of top-level messages older than Before.
+type MessagesBeforeParams struct {
+	TeamID  string `json:"team_id,omitempty"`
+	Channel string `json:"channel"`
+	Before  string `json:"before"`
+	Limit   int    `json:"limit,omitempty"`
+	// Cached reads only the local cache, without asking Slack.
+	Cached bool `json:"cached,omitempty"`
+}
+
+// MessagesBeforeResult is a page of older messages in chronological order.
+type MessagesBeforeResult struct {
+	Channel  store.Channel   `json:"channel"`
+	Messages []store.Message `json:"messages"`
+	HasMore  bool            `json:"has_more"`
+}
+
 // ThreadParams fetches replies in a thread.
 type ThreadParams struct {
 	TeamID   string `json:"team_id,omitempty"`
@@ -110,6 +128,14 @@ type EditParams struct {
 	Channel string `json:"channel"`
 	TS      string `json:"ts"`
 	Text    string `json:"text"`
+}
+
+// PermalinkParams identifies a single message, including a reply by its own TS.
+type PermalinkParams struct {
+	ThreadTS string `json:"thread_ts,omitempty"` // Used by the offline demo to simulate Slack’s response.
+	TeamID   string `json:"team_id"`
+	Channel  string `json:"channel"`
+	TS       string `json:"ts"`
 }
 
 // DeleteParams deletes a message.

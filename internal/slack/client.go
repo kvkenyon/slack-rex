@@ -842,6 +842,40 @@ func (c *Client) ConversationsHistoryAt(ctx context.Context, channelID, latest s
 	return out, nil
 }
 
+// ConversationsHistoryBefore fetches up to limit messages older than before, and
+// reports whether Slack has even older ones. It reads past a few empty pages, since
+// asking for the same ts again would only return the same empty page.
+func (c *Client) ConversationsHistoryBefore(ctx context.Context, channelID, before string, limit int) ([]store.Message, bool, error) {
+	params := url.Values{
+		"channel":   {channelID},
+		"latest":    {before},
+		"inclusive": {"false"},
+		"limit":     {strconv.Itoa(limit)},
+	}
+	for page := 1; ; page++ {
+		var resp struct {
+			Messages         []rawMessage `json:"messages"`
+			HasMore          bool         `json:"has_more"`
+			ResponseMetadata struct {
+				NextCursor string `json:"next_cursor"`
+			} `json:"response_metadata"`
+		}
+		if err := c.postForm(ctx, "conversations.history", params, &resp); err != nil {
+			return nil, false, err
+		}
+		cursor := resp.ResponseMetadata.NextCursor
+		if len(resp.Messages) == 0 && resp.HasMore && cursor != "" && page < 5 {
+			params.Set("cursor", cursor)
+			continue
+		}
+		out := make([]store.Message, 0, len(resp.Messages))
+		for _, rm := range resp.Messages {
+			out = append(out, convertRawMessage(c.teamID, channelID, rm))
+		}
+		return out, resp.HasMore, nil
+	}
+}
+
 // ConversationsReplies fetches all messages in a thread.
 func (c *Client) ConversationsReplies(ctx context.Context, channelID, threadTS string, limit int) ([]store.Message, error) {
 	if limit <= 0 {
@@ -913,6 +947,21 @@ func (c *Client) DeleteMessage(ctx context.Context, channelID, ts string) error 
 		"channel": {channelID},
 		"ts":      {ts},
 	}, nil)
+}
+
+// MessagePermalink lets Slack supply the workspace URL and thread context.
+func (c *Client) MessagePermalink(ctx context.Context, channel, ts string) (string, error) {
+	var result struct {
+		Permalink string `json:"permalink"`
+	}
+	if err := c.postForm(ctx, "chat.getPermalink", url.Values{"channel": {channel}, "message_ts": {ts}}, &result); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(result.Permalink)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return "", errors.New("Slack returned an invalid message link")
+	}
+	return result.Permalink, nil
 }
 
 // AddReaction adds an emoji reaction to a message.

@@ -655,39 +655,11 @@ func (s *Store) IncrementUnread(teamID, channelID, ts string, isMention bool) er
 
 // ListChannels returns channels enriched with DisplayName and TeamName.
 func (s *Store) ListChannels(teamID string) ([]Channel, error) {
-	// Load user handle lookup map & workspace self-user map for readable MPIM ("group DM") names.
-	usersByTeamHandle := make(map[string]map[string]User)
-	selfHandleByTeam := make(map[string]string)
-	if wsList, err := s.ListWorkspaces(); err == nil {
-		for _, w := range wsList {
-			if w.UserName != "" {
-				selfHandleByTeam[w.TeamID] = strings.ToLower(w.UserName)
-			}
-		}
-	}
-	if allUsers, err := s.ListUsers(teamID); err == nil {
-		for _, u := range allUsers {
-			m := usersByTeamHandle[u.TeamID]
-			if m == nil {
-				m = make(map[string]User)
-				usersByTeamHandle[u.TeamID] = m
-			}
-			if u.Name != "" {
-				m[strings.ToLower(u.Name)] = u
-			}
-			if u.DisplayName != "" {
-				lh := strings.ToLower(u.DisplayName)
-				if _, exists := m[lh]; !exists {
-					m[lh] = u
-				}
-			}
-		}
-	}
-
 	query := `
 		SELECT c.team_id, c.id, c.name, c.kind, c.is_private, c.is_member, c.is_muted, c.is_starred,
 		       c.dm_user_id, c.topic, c.purpose, c.last_read, c.latest_ts, c.unread_count, c.mention_count, c.updated_at,
-		       COALESCE(w.name, ''), COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, '')
+		       COALESCE(w.name, ''), COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, ''),
+		       COALESCE(w.user_name, '')
 		FROM channels c
 		LEFT JOIN workspaces w ON w.team_id = c.team_id
 		LEFT JOIN users u ON u.team_id = c.team_id AND u.id = c.dm_user_id
@@ -704,14 +676,16 @@ func (s *Store) ListChannels(teamID string) ([]Channel, error) {
 	}
 	defer rows.Close()
 	var out []Channel
+	groupDMs := make(map[string][]int)
+	self := make(map[string]string)
 	for rows.Next() {
 		var c Channel
 		var isPriv, isMem, isMuted, isStar int
-		var uDisp, uReal, uName string
+		var uDisp, uReal, uName, selfName string
 		if err := rows.Scan(
 			&c.TeamID, &c.ID, &c.Name, &c.Kind, &isPriv, &isMem, &isMuted, &isStar,
 			&c.DMUserID, &c.Topic, &c.Purpose, &c.LastRead, &c.LatestTS, &c.UnreadCount, &c.MentionCount, &c.UpdatedAt,
-			&c.TeamName, &uDisp, &uReal, &uName,
+			&c.TeamName, &uDisp, &uReal, &uName, &selfName,
 		); err != nil {
 			return nil, err
 		}
@@ -719,10 +693,39 @@ func (s *Store) ListChannels(teamID string) ([]Channel, error) {
 		c.IsMember = isMem != 0
 		c.IsMuted = isMuted != 0
 		c.IsStarred = isStar != 0
-		c.DisplayName = formatChannelDisplay(c, uDisp, uReal, uName, selfHandleByTeam[c.TeamID], usersByTeamHandle[c.TeamID])
+		if c.Kind == "mpim" {
+			groupDMs[c.TeamID] = append(groupDMs[c.TeamID], len(out))
+			self[c.TeamID] = strings.ToLower(selfName)
+		} else {
+			c.DisplayName = formatChannelDisplay(c, uDisp, uReal, uName, "", nil)
+		}
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Exhaust the cursor before querying the single SQLite connection again.
+	// Only group DM slugs need a directory; ordinary DMs use the join above.
+	for team, indices := range groupDMs {
+		byHandle := make(map[string]User)
+		users, _ := s.ListUsers(team)
+		for _, u := range users {
+			if u.Name != "" {
+				byHandle[strings.ToLower(u.Name)] = u
+			}
+			if u.DisplayName != "" {
+				key := strings.ToLower(u.DisplayName)
+				if _, exists := byHandle[key]; !exists {
+					byHandle[key] = u
+				}
+			}
+		}
+		for _, i := range indices {
+			c := &out[i]
+			c.DisplayName = formatChannelDisplay(*c, "", "", "", self[team], byHandle)
+		}
+	}
+	return out, nil
 }
 
 func formatChannelDisplay(c Channel, uDisp, uReal, uName, selfHandle string, byHandle map[string]User) string {
@@ -1113,9 +1116,21 @@ func (s *Store) UpdateReaction(teamID, channelID, ts, emoji, userID string, adde
 
 // ListMessages returns top-level messages (including broadcast replies) in chronological order.
 func (s *Store) ListMessages(teamID, channelID string, limit int) ([]Message, error) {
+	return s.listMessages(teamID, channelID, "", nil, limit)
+}
+
+// ListMessagesBefore returns the newest top-level messages older than before, in
+// chronological order. A non-empty from leaves out messages older than it.
+func (s *Store) ListMessagesBefore(teamID, channelID, before, from string, limit int) ([]Message, error) {
+	return s.listMessages(teamID, channelID, "AND m.ts < ? AND m.ts >= ?", []any{before, from}, limit)
+}
+
+// listMessages runs the timeline query with an extra SQL condition and its arguments.
+func (s *Store) listMessages(teamID, channelID, cond string, condArgs []any, limit int) ([]Message, error) {
 	if limit <= 0 {
 		limit = 50
 	}
+	args := append([]any{teamID, channelID}, condArgs...)
 	rows, err := s.db.Query(`
 		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
 		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
@@ -1123,11 +1138,11 @@ func (s *Store) ListMessages(teamID, channelID string, limit int) ([]Message, er
 		       COALESCE(NULLIF(m.avatar_url, ''), u.avatar_url, '')
 		FROM messages m
 		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
-		WHERE m.team_id = ? AND m.channel_id = ?
+		WHERE m.team_id = ? AND m.channel_id = ? `+cond+`
 		  AND (m.thread_ts = '' OR m.thread_ts = m.ts OR m.subtype = 'thread_broadcast')
 		ORDER BY m.ts DESC
 		LIMIT ?
-	`, teamID, channelID, limit)
+	`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

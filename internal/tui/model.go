@@ -141,9 +141,16 @@ type (
 		teamID   string
 		presence map[string]string
 	}
+	channelPreviewMsg struct {
+		seq           uint64
+		team, channel string
+		messages      []store.Message
+	}
 	messagesLoadedMsg struct {
+		seq      uint64
 		channel  store.Channel
 		messages []store.Message
+		from     string // ts the messages are complete from; empty means the first one
 		err      error
 	}
 	threadLoadedMsg struct {
@@ -164,6 +171,7 @@ type (
 		semanticNote     string
 		err              error
 	}
+	permalinkMsg    string
 	actionResultMsg struct {
 		status         string
 		statusRendered bool
@@ -264,6 +272,7 @@ type msgLineMeta struct {
 
 type msgEntrySpan struct {
 	msgIdx int
+	ts     string
 	start  int
 	end    int
 }
@@ -273,8 +282,10 @@ type msgListCache struct {
 	rev      uint64
 	width    int
 	lastRead string
+	drawer   drawerLayout
 	flat     []msgLineMeta
 	spans    []msgEntrySpan
+	anchor   scrollAnchor // position the next render keeps in place
 }
 
 type Model struct {
@@ -310,6 +321,7 @@ type Model struct {
 	channelByID          map[string]store.Channel
 	userByID             map[string]store.User
 	presenceByUser       map[string]string
+	useReportedAt        time.Time // when user input was last reported to the daemon
 	inbox                []store.InboxItem
 	unreadThreads        []store.UnreadThread
 	unreadThreadByKey    map[string]store.UnreadThread
@@ -332,6 +344,7 @@ type Model struct {
 	timelineManualScroll bool // true when user scrolled with mouse wheel; cleared on j/k/click
 	timelineMaxScroll    int  // cached max scroll offset from last frame
 	timelineCache        msgListCache
+	older                olderHistory
 	threadOpen           bool
 	threadTS             string
 	threadMsgs           []store.Message
@@ -346,7 +359,8 @@ type Model struct {
 	unsent               map[string]unsentMessage // composer content kept per conversation
 	composerLoaded       string                   // draft text last loaded into the composer
 	deleteTarget         *messageTarget           // message the open delete confirmation applies to
-	reactTarget          *messageTarget           // message the open reaction picker applies to
+	drawer               *reactionDrawer
+	reactTarget          *messageTarget // message the open reaction picker applies to
 	pendingFiles         []string
 
 	inlineImages    map[string]*inlineImageState
@@ -354,8 +368,11 @@ type Model struct {
 	emojiImgLoading map[string]bool
 	nextImageID     uint32
 	refreshedChans  map[string]bool
+	channelSeq      uint64
+	loadingChannel  bool
 
 	composer               textarea.Model
+	vim                    vimComposer
 	sectionEditor          sectionEditor
 	modalInput             textinput.Model
 	switcherIdx            int
@@ -788,6 +805,19 @@ func (m *Model) isActiveChannel(teamID, channelID string) bool {
 func (m *Model) openConversation(ch store.Channel, threadTS string) {
 	// Unsent text and staged files stay with the conversation they were meant for.
 	m.stashComposer()
+	if m.activeChan == nil || m.activeChan.TeamID != ch.TeamID || m.activeChan.ID != ch.ID {
+		// Never show the previous conversation under the new heading.
+		m.channelSeq++
+		m.loadingChannel = true
+		m.older = olderHistory{}
+		m.timelineCache.anchor = scrollAnchor{}
+		m.messages, m.threadMsgs = nil, nil
+		m.msgIdx, m.threadIdx = 0, 0
+		m.timelineScroll, m.timelineManualScroll = -1, false
+		m.threadScroll, m.threadManualScroll = -1, false
+		m.typingNotice, m.typingChanID, m.typingUserID = "", "", ""
+		m.msgCacheRev++
+	}
 	m.activeChan = &ch
 	m.threadOpen = threadTS != ""
 	m.threadTS = threadTS
@@ -853,15 +883,20 @@ func (m *Model) fetchMessagesCmd(teamID, channel string, refresh bool, around st
 	m.refreshedChans[key] = true
 	// Keep a timeline that was widened (e.g. by jumping to a search hit) from
 	// shrinking back to the newest page on reload.
-	limit := 60
+	limit, through := 60, ""
 	if len(m.messages) > limit && m.messages[0].TeamID == teamID && m.messages[0].ChannelID == channel {
-		limit = len(m.messages)
+		limit = min(len(m.messages), reloadPageSize)
+		if m.timelineScroll >= 0 {
+			through = m.messages[0].TS // the user is reading back, so keep all of it
+		}
 	}
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
+	client, parent, seq := m.client, m.ctx, m.channelSeq
+	fetch := func() tea.Msg {
+		ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 		defer cancel()
 		var res rpc.MessagesResult
-		err := m.client.Call(ctx, "messages", rpc.MessagesParams{
+		from := ""
+		err := client.Call(ctx, "messages", rpc.MessagesParams{
 			TeamID:  teamID,
 			Channel: channel,
 			Limit:   limit,
@@ -871,9 +906,25 @@ func (m *Model) fetchMessagesCmd(teamID, channel string, refresh bool, around st
 		if err != nil {
 			// Keep the requested channel so stale failures can be told apart from current ones.
 			res.Channel = store.Channel{TeamID: teamID, ID: channel}
+		} else if through != "" {
+			res.Messages, from = extendBack(ctx, client.Call, res.Channel, res.Messages, through)
 		}
-		return messagesLoadedMsg{channel: res.Channel, messages: res.Messages, err: err}
+		return messagesLoadedMsg{seq: seq, channel: res.Channel, messages: res.Messages, from: from, err: err}
 	}
+	if !m.loadingChannel || teamID == "" || channel == "" || around != "" || m.threadOpen {
+		return fetch
+	}
+	preview := func() tea.Msg {
+		ctx, cancel := context.WithTimeout(parent, time.Second)
+		defer cancel()
+		var msgs []store.Message
+		params := rpc.MessagesParams{TeamID: teamID, Channel: channel}
+		if err := client.Call(ctx, "cached_messages", params, &msgs); err != nil || len(msgs) == 0 {
+			return nil // Older daemon or cache miss: normal history is already in flight.
+		}
+		return channelPreviewMsg{seq: seq, team: teamID, channel: channel, messages: msgs}
+	}
+	return tea.Batch(preview, fetch)
 }
 
 func (m *Model) loadThreadCmd(teamID, channel, threadTS string, refresh bool) tea.Cmd {
@@ -1083,12 +1134,38 @@ func (m *Model) syncOSCStatus() {
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	model, cmd := m.update(msg)
+	cmd = tea.Batch(cmd, m.reportUseCmd(msg))
+	if m.drawer != nil && !m.drawer.matches(m) {
+		m.drawer = nil
+	}
 	// Navigation and manual collapse can both persist the sidebar layout.
 	if err := m.collapseErr; err != nil {
 		m.collapseErr = nil
 		cmd = tea.Batch(cmd, m.setError("Could not save sidebar preferences: "+err.Error()))
 	}
 	return model, cmd
+}
+
+// reportUseCmd tells the daemon the user is at the keyboard, so Slack can show them as active.
+func (m *Model) reportUseCmd(msg tea.Msg) tea.Cmd {
+	switch msg.(type) {
+	case tea.KeyPressMsg, tea.MouseClickMsg, tea.MouseWheelMsg, tea.PasteMsg:
+	default:
+		return nil
+	}
+	now := time.Now().Round(0)        // wall clock, so the first input after sleep is reported
+	since := now.Sub(m.useReportedAt) // negative if the clock was set back
+	if m.client == nil || (since >= 0 && since < useReportInterval) {
+		return nil
+	}
+	m.useReportedAt = now
+	client, parent := m.client, m.ctx
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		defer cancel()
+		_ = client.Call(ctx, "activity", nil, nil) // an older daemon doesn't know this method
+		return nil
+	}
 }
 
 func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1196,6 +1273,10 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		if m.focus == focusComposer && m.modal == modalNone {
+			if m.vim.normal {
+				m.vim.remember(m.vimSnapshot())
+				m.vim.visual, m.vim.pending = false, ""
+			}
 			var cmd tea.Cmd
 			m.composer, cmd = m.composer.Update(msg)
 			return m, cmd
@@ -1320,10 +1401,22 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(cmds...)
 
+	case channelPreviewMsg:
+		// The same channel ID can appear in multiple workspaces. A round trip
+		// back to that channel also starts a new visit.
+		if m.loadingChannel && msg.seq == m.channelSeq && m.activeChan != nil &&
+			m.activeChan.TeamID == msg.team && m.activeChan.ID == msg.channel && len(m.messages) == 0 {
+			m.messages = msg.messages
+			m.msgIdx = len(msg.messages) - 1
+			m.msgCacheRev++
+		}
+		return m, nil
+
 	case messagesLoadedMsg:
-		if m.activeChan != nil && !m.isActiveChannel(msg.channel.TeamID, msg.channel.ID) {
+		if msg.seq != m.channelSeq || (m.activeChan != nil && !m.isActiveChannel(msg.channel.TeamID, msg.channel.ID)) {
 			return m, nil // late response for a channel the user has already left
 		}
+		m.loadingChannel = false
 		if msg.err != nil {
 			m.errLine = msg.err.Error()
 			m.pendingJump = nil
@@ -1345,6 +1438,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			prevSelTS = m.messages[m.msgIdx].TS
 		}
 		m.activeChan = &ch
+		if sameChan && !wasAtBottom {
+			msg.messages = joinOlder(m.messages, msg.messages, msg.from)
+		}
 		m.messages = msg.messages
 		m.msgCacheRev++
 		var jump *searchJump
@@ -1416,6 +1512,9 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.loadThreadCmd(ch.TeamID, ch.ID, m.threadTS, true))
 		}
 		return m, tea.Batch(cmds...)
+
+	case olderMessagesMsg:
+		return m, m.addOlderMessages(msg)
 
 	case threadLoadedMsg:
 		if !m.threadOpen || m.threadTS != msg.threadTS || (m.activeChan != nil && !m.isActiveChannel(msg.channel.TeamID, msg.channel.ID)) {
@@ -1512,6 +1611,8 @@ func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case zenSetResultMsg:
 		return m, m.handleZenSetResult(msg)
 
+	case permalinkMsg:
+		return m, m.yankTextCmd(string(msg), "message link")
 	case actionResultMsg:
 		if msg.err != nil {
 			errText := msg.err.Error()
@@ -1840,6 +1941,9 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 		m.threadManualScroll = true
 	default:
 		if m.timelineMaxScroll <= 0 {
+			if delta < 0 {
+				return m, m.loadOlderCmd(true)
+			}
 			return m, nil
 		}
 		cur := m.timelineScroll
@@ -1855,6 +1959,9 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 			m.timelineScroll = next
 		}
 		m.timelineManualScroll = true
+		if delta < 0 && next <= olderWheelMargin {
+			return m, m.loadOlderCmd(cur == 0)
+		}
 	}
 	return m, nil
 }
@@ -2196,6 +2303,13 @@ func (m *Model) confirmEmojiSelection() (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) setFocus(f focusArea) {
+	if m.vim.enabled && (f != focusComposer || m.focus != focusComposer) {
+		m.composer.ClearSelection()
+		m.vim = vimComposer{enabled: true}
+		if f == focusComposer {
+			m.vim.insertStart = m.vimSnapshot()
+		}
+	}
 	m.focus = f
 	if f == focusComposer {
 		m.composer.Focus()
@@ -2333,6 +2447,12 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		if m.vim.enabled && m.vimKey(key) {
+			// Reposition the viewport after direct cursor and selection changes.
+			var cmd tea.Cmd
+			m.composer, cmd = m.composer.Update(tea.KeyPressMsg{})
+			return m, cmd
+		}
 		switch key {
 		case "esc":
 			wasEditing := m.editingTS != ""
@@ -2458,6 +2578,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.cycleFocus(-1)
 		return m, nil
 	case "esc":
+		if m.drawer != nil {
+			m.drawer = nil
+			return m, nil
+		}
 		if m.focus == focusSidebar && strings.TrimSpace(m.sidebarFilter.Value()) != "" {
 			m.sidebarFilter.SetValue("")
 			m.sidebarIdx = 0
@@ -2636,14 +2760,17 @@ func (m *Model) handleMessageNavKey(key string) (tea.Model, tea.Cmd) {
 		if *idx < len(list)-1 {
 			*idx++
 		}
-	case "k", "up":
+	case "k", "up", "g":
 		*manual = false
-		if *idx > 0 {
+		atTop := *idx == 0
+		if key == "g" {
+			*idx = 0
+		} else if !atTop {
 			*idx--
 		}
-	case "g":
-		*manual = false
-		*idx = 0
+		if m.focus == focusTimeline && *idx <= olderKeyMargin {
+			return m, m.loadOlderCmd(atTop)
+		}
 	case "G":
 		*manual = false
 		if len(list) > 0 {
@@ -2662,6 +2789,27 @@ func (m *Model) handleMessageNavKey(key string) (tea.Model, tea.Cmd) {
 	case "t", "enter":
 		if m.focus == focusTimeline && m.activeChan != nil && *idx >= 0 && *idx < len(list) {
 			return m.openThreadForMessage(list[*idx])
+		}
+	case "=":
+		if m.drawer != nil {
+			m.drawer = nil
+			return m, nil
+		}
+		if sel := m.selectedMessage(); sel != nil {
+			if len(sel.Reactions) == 0 {
+				return m, m.setStatus("No reactions yet")
+			}
+			*manual = false
+			m.drawer = &reactionDrawer{focus: m.focus, team: sel.TeamID, channel: sel.ChannelID, ts: sel.TS}
+		}
+	case "pgup", "pgdown":
+		if d := m.drawer; d != nil {
+			*manual = false
+			if key == "pgup" {
+				d.page = max(0, d.page-1)
+			} else if d.page+1 < d.pages {
+				d.page++
+			}
 		}
 	case "+":
 		if m.reactTarget = m.targetForSelected(); m.reactTarget != nil {
@@ -2686,6 +2834,19 @@ func (m *Model) handleMessageNavKey(key string) (tea.Model, tea.Cmd) {
 	case "o":
 		if sel := m.selectedMessage(); sel != nil {
 			return m, m.openSelectedMediaCmd(*sel)
+		}
+	case "ctrl+y":
+		if sel := m.selectedMessage(); sel != nil && m.activeChan != nil {
+			p := rpc.PermalinkParams{TeamID: m.activeChan.TeamID, Channel: m.activeChan.ID, TS: sel.TS, ThreadTS: sel.ThreadTS}
+			return m, func() tea.Msg {
+				ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
+				defer cancel()
+				var link string
+				if err := m.client.Call(ctx, "permalink", p, &link); err != nil {
+					return actionResultMsg{err: fmt.Errorf("copy message link: %w", err)}
+				}
+				return permalinkMsg(link)
+			}
 		}
 	case "y":
 		if sel := m.selectedMessage(); sel != nil {
@@ -3748,6 +3909,9 @@ func (m *Model) renderTimelinePane(originX, w, h int) string {
 	title := "Select a conversation (Ctrl+K)"
 	if m.activeChan != nil {
 		title = m.styles.header.Render(sanitizeTerminalText(m.activeChan.DisplayName))
+		if m.loadingChannel && len(m.messages) > 0 {
+			title += m.styles.subtle.Render("  cached · refreshing")
+		}
 		if m.activeChan.IsMuted {
 			title += " " + m.styles.subtle.Render("🔇 muted")
 		}
@@ -3850,6 +4014,9 @@ func clampLineWidth(line string, maxW int) string {
 func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool, lastRead string, originX, paneW, w, maxLines, baseY int, hitY, threadHintY map[int]int, scrollTop *int, manualScroll bool, maxScrollOut *int, cache *msgListCache) string {
 	if len(msgs) == 0 {
 		empty := m.styles.subtle.Render("\n  No messages cached yet. Press `i` to write or `r` to refresh.")
+		if m.loadingChannel && cache == &m.timelineCache {
+			empty = m.styles.subtle.Render("\n  Loading messages…")
+		}
 		if maxScrollOut != nil {
 			*maxScrollOut = 0
 		}
@@ -3857,7 +4024,11 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 	}
 
 	// Build/reuse cached flattened message lines so scrolling & cursor movement are O(viewport)!
-	if cache == nil || !cache.valid || cache.rev != m.msgCacheRev || cache.width != w || cache.lastRead != lastRead {
+	var drawer drawerLayout
+	if focused && m.drawer != nil && m.drawer.matches(m) && !m.triageMode {
+		drawer = drawerLayout{index: selIdx, limit: min(6, max(1, maxLines-3)), page: m.drawer.page}
+	}
+	if cache == nil || cache.drawer != drawer || !cache.valid || cache.rev != m.msgCacheRev || cache.width != w || cache.lastRead != lastRead {
 		type imgSlot struct {
 			key  string
 			cols int
@@ -3971,6 +4142,10 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 			}
 			if rx := FormatReactions(msg.Reactions); rx != "" {
 				msgBuf.WriteString("\n" + m.styles.reactionPill.Render(rx))
+				if drawer.limit > 0 && i == drawer.index {
+					msgBuf.WriteString("\n" + m.renderReactionDrawer(msg, w-2, drawer.limit))
+					drawer.page = m.drawer.page
+				}
 			}
 			showThreadHints := threadHintY != nil
 			if showThreadHints && msg.ReplyCount > 0 && msg.ThreadTS == msg.TS {
@@ -4044,10 +4219,11 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 				fm.line = clampLineWidth(fm.line, w)
 				flat = append(flat, fm)
 			}
-			spans = append(spans, msgEntrySpan{msgIdx: e.msgIdx, start: startLine, end: len(flat)})
+			spans = append(spans, msgEntrySpan{msgIdx: e.msgIdx, ts: msgs[e.msgIdx].TS, start: startLine, end: len(flat)})
 		}
 		if cache != nil {
 			cache.valid = true
+			cache.drawer = drawer
 			cache.rev = m.msgCacheRev
 			cache.width = w
 			cache.lastRead = lastRead
@@ -4056,6 +4232,9 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 		}
 	}
 
+	if top, ok := cache.takeHeldPosition(); ok && scrollTop != nil && *scrollTop >= 0 {
+		*scrollTop = top
+	}
 	flat := cache.flat
 	spans := cache.spans
 	if len(spans) == 0 {
@@ -4096,7 +4275,9 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 
 	if !manualScroll {
 		selSpan := spans[selEntryPos]
-		if selSpan.start < top {
+		if drawer.limit > 0 && selSpan.end-selSpan.start >= maxLines {
+			top = selSpan.end - maxLines
+		} else if selSpan.start < top {
 			top = selSpan.start
 		} else if selSpan.end > top+maxLines {
 			if selSpan.end-selSpan.start >= maxLines {
@@ -4239,15 +4420,19 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 	hasContent := strings.TrimSpace(val) != "" || len(m.pendingFiles) > 0
 	isFocused := m.focus == focusComposer
 
+	sendHint, saveHint, draftHint := "Enter sends", "Enter saves", "press Enter to send"
+	if isFocused && m.vim.normal {
+		sendHint, saveHint, draftHint = "i then Enter sends", "i then Enter saves", "i then Enter to send"
+	}
 	var banner string
 	if len(m.pendingFiles) > 0 {
 		names := make([]string, 0, len(m.pendingFiles))
 		for _, fp := range m.pendingFiles {
 			names = append(names, filepath.Base(fp))
 		}
-		banner = m.styles.draftBanner.Render("📎 "+strings.Join(names, ", ")+" — Enter sends · Esc cancels") + "\n"
+		banner = m.styles.draftBanner.Render("📎 "+strings.Join(names, ", ")+" — "+sendHint+" · Esc cancels") + "\n"
 	} else if m.editingTS != "" {
-		banner = m.styles.draftBanner.Render("✏️ Editing message — Enter saves · Esc cancels") + "\n"
+		banner = m.styles.draftBanner.Render("✏️ Editing message — "+saveHint+" · Esc cancels") + "\n"
 	} else if !m.acActive && m.composerEmojiHint() != "" {
 		banner = m.styles.subtle.Render(ansi.Truncate(m.composerEmojiHint(), innerW, "…")) + "\n"
 	} else if m.activeChan != nil {
@@ -4256,7 +4441,7 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 			tts = m.threadTS
 		}
 		if d, ok := m.draftsByKey[m.activeChan.TeamID+"/"+m.activeChan.ID+"/"+tts]; ok && d.Source == "agent" {
-			banner = m.styles.draftBanner.Render("🤖 Agent draft — review & press Enter to send") + "\n"
+			banner = m.styles.draftBanner.Render("🤖 Agent draft — review & "+draftHint) + "\n"
 		}
 	}
 
@@ -4297,6 +4482,9 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 	toolbar := rightAction
 	if gap >= 2 {
 		toolbar = leftHints + strings.Repeat(" ", gap) + rightAction
+	}
+	if isFocused && m.vim.enabled {
+		toolbar = m.styles.subtle.Render(m.vim.hint())
 	}
 	toolbar = ansi.Truncate(toolbar, innerW, "…")
 
@@ -4373,6 +4561,7 @@ func (m *Model) renderModal() string {
 			"  z / Space      Collapse or expand sidebar section (or click section header)",
 			"  x / right-click Move a conversation to another section",
 			"  Ctrl+K         Quick switcher across all channels & DMs",
+			"  k / g          Up / top of loaded messages; near the top, older ones load (wheel too)",
 			"  i / a          Focus message composer (Enter sends, Alt+Enter newline)",
 			"  Tab            Autocomplete @user, #channel, :emoji: (or cycle panes)",
 			"  Ctrl+E         Compose message in $EDITOR",
@@ -4381,9 +4570,10 @@ func (m *Model) renderModal() string {
 			"  T              Priority Triage Queue (ranked P0–P3 missed messages: e done · r reply · 1/2/3 ack · E sweep bots)",
 			"  Z              Zen / Focus Mode (pause desktop notifications & Rex pills with timer + end-of-session Triage)",
 			"  t / Enter      Open thread for selected message",
-			"  +              Visual emoji picker (react to selected message)",
+			"  + / =          Add a reaction (`+`) or toggle names (`=`, PgUp/PgDn for more)",
 			"  Alt+E / Ctrl+O Visual emoji picker while composing (inserts emoji)",
 			"  e / d          Edit or delete selected message",
+			"  Ctrl+Y         Copy Slack link to the selected message or reply",
 			"  y / Y          Yank (copy) message text (`y`) or link/quote (`Y`); or drag mouse to copy",
 			"  o              Open link, Huddle, or attachment (OS opener / rex open)",
 			"  v              Fullscreen image preview (Kitty Graphics or half-blocks fallback)",
@@ -4587,6 +4777,7 @@ func (m *Model) renderModal() string {
 // Run launches the Bubble Tea v2 program (Ultraviolet double-buffered framebuffer + DEC 2026 sync).
 func Run(opts Options) error {
 	m := NewModel(opts)
+	m.vim.enabled = os.Getenv("SLACK_REX_VIM") == "1"
 	defer m.Close()
 	p := tea.NewProgram(m)
 	_, err := p.Run()

@@ -89,7 +89,7 @@ func TestFailedSendReturnsToItsOwnConversation(t *testing.T) {
 				t.Fatalf("error should name the conversation: %q", m.errLine)
 			}
 			m.openConversation(misdirectDM, thread)
-			m.Update(messagesLoadedMsg{channel: misdirectDM}) // history arriving must not wipe it
+			m.Update(messagesLoadedMsg{seq: m.channelSeq, channel: misdirectDM}) // history arriving must not wipe it
 			if m.composer.Value() != "private" || m.editingTS != editTS || !reflect.DeepEqual(m.pendingFiles, files) {
 				t.Fatalf("not restored: %q edit=%q files=%v", m.composer.Value(), m.editingTS, m.pendingFiles)
 			}

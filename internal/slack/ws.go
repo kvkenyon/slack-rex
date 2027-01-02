@@ -223,6 +223,12 @@ func (s *Stream) SubscribePresence(userIDs []string) {
 	s.sendPresenceFrames(cleaned)
 }
 
+// SendActivity tells Slack the user is active, which should reset Slack's auto-away timer. Slack
+// doesn't document this frame; another third-party client uses it for the same purpose.
+func (s *Stream) SendActivity() error {
+	return s.writeJSON(map[string]any{"type": "tickle"})
+}
+
 func (s *Stream) sendPresenceFrames(ids []string) {
 	if len(ids) == 0 {
 		return

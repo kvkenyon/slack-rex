@@ -86,6 +86,48 @@ func TestDemoServerOfflineLifecycle(t *testing.T) {
 	}
 }
 
+func TestDemoCachedMessagesRequiresBothIDs(t *testing.T) {
+	srv, err := Start(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	cl := rpc.NewClient(srv.SocketPath())
+	var msgs []store.Message
+	for _, p := range []rpc.MessagesParams{{TeamID: demoTeamID}, {Channel: "C01DEPLOY"}} {
+		if err := cl.Call(t.Context(), "cached_messages", p, &msgs); err == nil {
+			t.Errorf("accepted incomplete preview request: %+v", p)
+		}
+	}
+	p := rpc.MessagesParams{TeamID: demoTeamID, Channel: "C01DEPLOY"}
+	if err := cl.Call(t.Context(), "cached_messages", p, &msgs); err != nil || len(msgs) == 0 {
+		t.Fatalf("preview: %d messages, err=%v", len(msgs), err)
+	}
+}
+
+func TestDemoMessagesBeforeDefaultLimit(t *testing.T) {
+	ctx := context.Background()
+	srv, err := Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	cl := rpc.NewClient(srv.SocketPath())
+	var drafts []store.Draft
+	if err := cl.Call(ctx, "draft_list", rpc.ChannelsParams{}, &drafts); err != nil || len(drafts) == 0 {
+		t.Fatalf("drafts: %d, %v", len(drafts), err)
+	}
+	var res rpc.MessagesBeforeResult
+	if err := cl.Call(ctx, "messages_before", rpc.MessagesBeforeParams{
+		TeamID: demoTeamID, Channel: drafts[0].ChannelID, Before: "1",
+	}, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 0 || res.HasMore {
+		t.Fatalf("before the first message: %d messages, hasMore=%v", len(res.Messages), res.HasMore)
+	}
+}
+
 func TestDemoSectionEdits(t *testing.T) {
 	srv, err := Start(t.Context())
 	if err != nil {

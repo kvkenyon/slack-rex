@@ -387,17 +387,56 @@ type richTextStyle struct {
 	Code   bool `json:"code"`
 }
 
+func orderedListMarker(depth, n int) string {
+	switch depth % 3 {
+	case 1:
+		var letters string
+		for n > 0 {
+			n--
+			letters = string(rune('a'+n%26)) + letters
+			n /= 26
+		}
+		return letters + ". "
+	case 2:
+		// Keep the output bounded for unusually large offsets.
+		if n <= 3999 {
+			var roman strings.Builder
+			for _, digit := range []struct {
+				value int
+				text  string
+			}{
+				{1000, "m"}, {900, "cm"}, {500, "d"}, {400, "cd"},
+				{100, "c"}, {90, "xc"}, {50, "l"}, {40, "xl"},
+				{10, "x"}, {9, "ix"}, {5, "v"}, {4, "iv"}, {1, "i"},
+			} {
+				for n >= digit.value {
+					roman.WriteString(digit.text)
+					n -= digit.value
+				}
+			}
+			return roman.String() + ". "
+		}
+	}
+	return fmt.Sprintf("%d. ", n)
+}
+
 func renderRichTextBlock(elements []json.RawMessage, users map[string]store.User, channels map[string]store.Channel, styles *themeStyles, width int) string {
 	var parts []string
+	// Slack can split one list across adjacent elements, including around sublists.
+	var counts [32]int
 	for _, raw := range elements {
 		var hdr struct {
 			Type     string            `json:"type"`
 			Style    json.RawMessage   `json:"style"`
 			Indent   int               `json:"indent"`
+			Offset   *int              `json:"offset"`
 			Elements []json.RawMessage `json:"elements"`
 		}
 		if err := json.Unmarshal(raw, &hdr); err != nil {
 			continue
+		}
+		if hdr.Type != "rich_text_list" {
+			clear(counts[:])
 		}
 		switch hdr.Type {
 		case "rich_text_section":
@@ -438,9 +477,16 @@ func renderRichTextBlock(elements []json.RawMessage, users map[string]store.User
 		case "rich_text_list":
 			var listStyle string
 			_ = json.Unmarshal(hdr.Style, &listStyle)
-			indent := strings.Repeat("  ", hdr.Indent)
+			depth := min(max(hdr.Indent, 0), len(counts)-1)
+			clear(counts[depth+1:])
+			if listStyle != "ordered" {
+				counts[depth] = 0
+			} else if hdr.Offset != nil && *hdr.Offset >= 0 && *hdr.Offset <= 1<<31-1 {
+				counts[depth] = *hdr.Offset
+			}
+			indent := strings.Repeat("  ", depth)
 			var listLines []string
-			for i, itemRaw := range hdr.Elements {
+			for _, itemRaw := range hdr.Elements {
 				var item struct {
 					Elements []json.RawMessage `json:"elements"`
 				}
@@ -449,15 +495,19 @@ func renderRichTextBlock(elements []json.RawMessage, users map[string]store.User
 				}
 				bullet := "• "
 				if listStyle == "ordered" {
-					bullet = fmt.Sprintf("%d. ", i+1)
+					counts[depth]++
+					bullet = orderedListMarker(depth, counts[depth])
 				}
 				span := renderRichTextSpans(item.Elements, users, channels, styles)
-				itemW := width - len(indent) - len(bullet)
+				prefix := indent + bullet
+				prefixWidth := lipgloss.Width(prefix)
+				itemW := width - prefixWidth
 				if itemW < 12 {
 					itemW = 12
 				}
 				wrapped := lipgloss.NewStyle().Width(itemW).Render(span)
-				listLines = append(listLines, indent+bullet+wrapped)
+				wrapped = strings.ReplaceAll(wrapped, "\n", "\n"+strings.Repeat(" ", prefixWidth))
+				listLines = append(listLines, prefix+wrapped)
 			}
 			if len(listLines) > 0 {
 				parts = append(parts, strings.Join(listLines, "\n"))

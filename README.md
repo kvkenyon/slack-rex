@@ -142,14 +142,16 @@ Open TUI sessions automatically reconnect when the daemon restarts (press `U` in
 | `Ctrl+K` | Quick Switcher across all workspaces, channels & DMs |
 | `X` on a conversation | Move several conversations in its workspace. Use ↑/↓ and Space or click to toggle selections. Press Enter to review the count and workspace, then Enter or click a destination to move. Esc cancels. After a partial move, check the reported IDs and retry only those conversations. |
 | `x` or right-click a conversation | Move within its workspace. Select a custom section, Starred or the default home with ↑/↓ and Enter, or click a destination. Esc cancels. A confirmed move clears the sidebar filter and reveals the conversation in All. |
-| `j` / `k` / `h` / `l` | Navigate messages & panes (`g` top, `G` bottom, `h`/`l` between sidebar, timeline & thread) |
+| `j` / `k` / `h` / `l` | Navigate messages & panes (`g` top, `G` bottom, `h`/`l` between sidebar, timeline & thread). Near the top of a channel, going up with `k`, `g` or the wheel loads older messages. |
 | `b` / `B` (`Alt+←`/`→`) | Navigate **Back** / **Forward** across channel & search history |
+| `Ctrl+Y` | Copy the Slack permalink for the selected message or thread reply (requires a connection to Slack). |
 | `y` / `Y` | **Yank (copy)** message text (`y`) or link/quote (`Y`) via OSC 52 + clipboard |
 | `i` / `a` | Focus message composer (`Enter` send, `Alt+Enter` newline, `Esc` cancel, inline `@`/`#`/`:` autocomplete) |
 | `Tab` / `↑` / `↓` | Navigate & insert inline `@user`, `#channel`, `:emoji:` autocomplete suggestions |
 | `Ctrl+E` | Compose long message in `$EDITOR` |
 | `t` / `Enter` | Open thread drawer for selected message (`Esc` closes) |
 | `+` / `Alt+E` | Visual emoji picker (standard Unicode + custom workspace emojis!) |
+| `=` | Show names below reactions on a message or reply. Use `PgUp`/`PgDn` for longer lists. Press `=` or `Esc` to close, or move to another message. |
 | `v` / `o` | Fullscreen image zoom (`v`) · Open link, Huddle, or file (`o`) |
 | `Ctrl+V` / `V` | Paste screenshot directly from clipboard (macOS & Linux Wayland/X11) |
 | Drag & Drop / `Ctrl+U` | Drop any screenshot or file onto the pane to attach & upload |
@@ -160,9 +162,30 @@ Open TUI sessions automatically reconnect when the daemon restarts (press `U` in
 | `T` | **Priority Triage Queue** — Superhuman/Linear ranked review (`P0`–`P3`): `e`/`Space` done, `r` reply, `1`/`2`/`3` ack, `E` sweep bots |
 | `Z` | **Zen / Focus Mode** — pause desktop notifications & Rex pills with a timer (`30m`/`1h`/`2h`/`tomorrow`/`indefinite`) + end-of-session Triage |
 | `p` / `f` | Pop out active channel/thread to a **Tab** (`p`) or **Floating Pane** (`f`) in Rex, tmux, Zellij, Kitty, or WezTerm |
-| `,` / `S` | Open interactive **Settings** screen (notifications, copy-on-select, auto-update, cloud sync, daemon) |
+| `,` / `S` | Open interactive **Settings** screen (notifications, show me as active, copy-on-select, auto-update, cloud sync, daemon) |
 | `[` / `w` / `r` / `U` | Toggle sidebar (`[`) · Cycle workspace (`w`) · Refresh (`r`) · Live update (`U`) |
 | `?` / `q` | Help modal (`?`) · Quit with confirmation dialog (`q`) |
+
+### Optional Vim editing in the composer
+
+Try `SLACK_REX_VIM=1 slack-rex --demo` or set `SLACK_REX_VIM=1` when launching
+the TUI. This works in channel and thread drafts without an external editor.
+
+Press `i` to write. The toolbar shows **INSERT**, **NORMAL** or **VISUAL**.
+`Esc` dismisses autocomplete first, then moves from Insert to Normal.
+In Normal, `Esc` cancels a pending command or leaves the composer.
+Only Insert mode submits with `Enter`. `Alt+Enter` inserts a newline.
+
+| Keys | Action |
+| --- | --- |
+| `h j k l`, `w b e`, `0 ^ $`, `gg G` | Move by character, word, line or buffer. Words are separated by whitespace. |
+| `i a I A`, `o O` | Insert, append, or open a line below or above |
+| `x dw diw dd D`, `cw ciw cc C` | Delete or change text |
+| `v` then `h j k l` | Select text. `y` copies, `d` deletes, `c` changes, `Esc` returns to Normal. |
+| `yy`, `p P`, `u`, `Ctrl+R` | Copy a line, paste after or before, undo, redo |
+
+The draft's undo history and private yank register clear when you leave the
+composer. `Ctrl+E` still opens `$EDITOR`.
 
 ### Global Rex Shortcuts (from *any* Rex pane)
 
@@ -290,6 +313,7 @@ Pick your preferred CLI (`auto` / `claude` / `codex` / `agy` / `opencode`) anyti
 - **Where do my credentials live?** Exclusively in **macOS Keychain** (written via `security -i` stdin, never argv) with zero silent plaintext fallback. Custom `SLACK_REX_HOME` profiles use isolated Keychain service names unless `SLACK_REX_NO_KEYCHAIN=1` is explicitly set.
 - **How are AI agents kept from sending messages?** MCP uses `agent.sock` by default. The daemon checks the allowed methods on each socket independently. Only `--allow-send` adds sending and reactions. Section edits require `--allow-section-edits`. All four modes protect your drafts and label staged drafts as agent drafts. Agent Handoff starts agents with `SLACK_REX_AGENT=1`, which holds the `slack-rex` CLI to the same limits. That guards against mistakes and malicious messages, but it isn't a sandbox: an agent with unrestricted shell access runs as you and could unset it, so keep your agent's own command approvals on.
 - **Does semantic search send messages to the cloud?** No — `auto` mode only uses local **Ollama**. Cloud embedding providers (`openai`, `gemini`) require explicit opt-in in Settings/config.
+- **When do coworkers see me as active?** By default, while you use slack-rex and for 10 minutes after your last key press, click or scroll. Slack then waits about 30 more minutes before it shows you as away. In **Settings (`,`)**, change **Idle after** or set **Show me as active** to `While the daemon runs` or `Off` (`presence_idle_m` and `presence_mode` in `config.json`). The daemon keeps running after you close slack-rex, so `While the daemon runs` can show you as active when you aren't there. Zen Mode pauses all of this. After you start Zen Mode or choose `Off`, Slack can still show you as active for about 30 minutes. `slack-rex status` prints how Slack shows you.
 - **How are terminal escape attacks & updates handled?** All untrusted Slack content is sanitized via `internal/termtext.Sanitize` before rendering, OSC 8 links are restricted to control-free `http`/`https`/`mailto`, attachment auto-open uses a safe preview allowlist, and both `install.sh` and `slack-rex update` verify SHA-256 checksums and a pinned Ed25519 release signature.
 - **Cloud snapshot sync:** Credentials stay in Keychain and are never synced, **but `cache-snapshot.db` stores cached Slack messages, DMs, and drafts in plaintext** in your chosen iCloud/Google Drive/custom folder.
 - **No CGo required:** Compiles to a single static Go binary (`modernc.org/sqlite`).
