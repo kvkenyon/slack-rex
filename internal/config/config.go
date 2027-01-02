@@ -31,14 +31,49 @@ type Config struct {
 	CloudSyncIntervalM   int      `json:"cloud_sync_interval_m,omitempty"`
 	EmbedProvider        string   `json:"embed_provider,omitempty"` // "auto" | "ollama" | "openai" | "gemini" | "off"
 	EmbedModel           string   `json:"embed_model,omitempty"`
-	AgentCommand         string   `json:"agent_command,omitempty"`  // "auto" | "claude" | "codex" | "agy" | "opencode" | custom binary
-	AgentWorkDir         string   `json:"agent_work_dir,omitempty"` // working dir for Agent Handoff splits (default ~/dev or $HOME)
-	ZenUntil             int64    `json:"zen_until,omitempty"`      // 0 = off, -1 = indefinite, >0 = Unix seconds when Zen ends
+	AgentCommand         string   `json:"agent_command,omitempty"`   // "auto" | "claude" | "codex" | "agy" | "opencode" | custom binary
+	AgentWorkDir         string   `json:"agent_work_dir,omitempty"`  // working dir for Agent Handoff splits (default ~/dev or $HOME)
+	ZenUntil             int64    `json:"zen_until,omitempty"`       // 0 = off, -1 = indefinite, >0 = Unix seconds when Zen ends
+	PresenceMode         string   `json:"presence_mode,omitempty"`   // "in_use" | "always" | "off": when Slack shows the user as active
+	PresenceIdleM        int      `json:"presence_idle_m,omitempty"` // "in_use" only: minutes without input before going idle
 }
+
+// Presence modes for Config.PresenceMode. Empty means PresenceInUse.
+const (
+	PresenceInUse  = "in_use"
+	PresenceAlways = "always"
+	PresenceOff    = "off"
+)
+
+const defaultPresenceIdleM = 10
 
 // IsZenActive reports whether Zen / Focus Mode is currently active at time now.
 func (c Config) IsZenActive(now time.Time) bool {
 	return c.ZenUntil < 0 || (c.ZenUntil > 0 && now.Unix() < c.ZenUntil)
+}
+
+// ShowsActive reports whether Slack should be told the user is active at time now, given when
+// they last used slack-rex (zero if they haven't yet). Zen Mode always wins.
+func (c Config) ShowsActive(lastUse, now time.Time) bool {
+	if c.IsZenActive(now) {
+		return false
+	}
+	switch c.PresenceMode {
+	case PresenceOff:
+		return false
+	case PresenceAlways:
+		return true
+	}
+	idle := now.Sub(lastUse) // negative if the clock was set back; better idle than active for hours
+	return !lastUse.IsZero() && idle >= 0 && idle < time.Duration(c.PresenceIdleMinutes())*time.Minute
+}
+
+// PresenceIdleMinutes returns PresenceIdleM, or the default when it is unset.
+func (c Config) PresenceIdleMinutes() int {
+	if c.PresenceIdleM == 0 {
+		return defaultPresenceIdleM
+	}
+	return c.PresenceIdleM
 }
 
 // DetectICloudDir returns the default iCloud Drive sync folder for slack-rex on macOS, if iCloud Drive is present.
@@ -88,6 +123,8 @@ func DefaultConfig() Config {
 		CloudSyncIntervalM:   15,
 		EmbedProvider:        "auto",
 		AgentCommand:         "auto",
+		PresenceMode:         PresenceInUse,
+		PresenceIdleM:        defaultPresenceIdleM,
 	}
 }
 
@@ -155,6 +192,14 @@ func Validate(cfg Config) error {
 	case "", "auto", "ollama", "openai", "gemini", "off":
 	default:
 		return fmt.Errorf("invalid embed_provider %q (expected auto, ollama, openai, gemini, or off)", cfg.EmbedProvider)
+	}
+	switch cfg.PresenceMode {
+	case "", PresenceInUse, PresenceAlways, PresenceOff:
+	default:
+		return fmt.Errorf("invalid presence_mode %q (expected in_use, always, or off)", cfg.PresenceMode)
+	}
+	if cfg.PresenceIdleM < 0 {
+		return fmt.Errorf("presence_idle_m must be >= 0 (got %d)", cfg.PresenceIdleM)
 	}
 	if cfg.MarkReadDebounceS < 0 {
 		return fmt.Errorf("mark_read_debounce_s must be >= 0 (got %d)", cfg.MarkReadDebounceS)

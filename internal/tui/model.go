@@ -321,6 +321,7 @@ type Model struct {
 	channelByID          map[string]store.Channel
 	userByID             map[string]store.User
 	presenceByUser       map[string]string
+	useReportedAt        time.Time // when user input was last reported to the daemon
 	inbox                []store.InboxItem
 	unreadThreads        []store.UnreadThread
 	unreadThreadByKey    map[string]store.UnreadThread
@@ -1132,6 +1133,7 @@ func (m *Model) syncOSCStatus() {
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	model, cmd := m.update(msg)
+	cmd = tea.Batch(cmd, m.reportUseCmd(msg))
 	if m.drawer != nil && !m.drawer.matches(m) {
 		m.drawer = nil
 	}
@@ -1141,6 +1143,28 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = tea.Batch(cmd, m.setError("Could not save sidebar preferences: "+err.Error()))
 	}
 	return model, cmd
+}
+
+// reportUseCmd tells the daemon the user is at the keyboard, so Slack can show them as active.
+func (m *Model) reportUseCmd(msg tea.Msg) tea.Cmd {
+	switch msg.(type) {
+	case tea.KeyPressMsg, tea.MouseClickMsg, tea.MouseWheelMsg, tea.PasteMsg:
+	default:
+		return nil
+	}
+	now := time.Now().Round(0)        // wall clock, so the first input after sleep is reported
+	since := now.Sub(m.useReportedAt) // negative if the clock was set back
+	if m.client == nil || (since >= 0 && since < useReportInterval) {
+		return nil
+	}
+	m.useReportedAt = now
+	client, parent := m.client, m.ctx
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+		defer cancel()
+		_ = client.Call(ctx, "activity", nil, nil) // an older daemon doesn't know this method
+		return nil
+	}
 }
 
 func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {

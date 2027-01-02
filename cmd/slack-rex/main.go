@@ -580,6 +580,8 @@ func runStatus(paths config.Paths, args []string) {
 			state = "AUTH ERROR: " + termtext.Sanitize(w.AuthError)
 		} else if !w.Connected {
 			state = "connecting"
+		} else if w.Presence != "" {
+			state += ", Slack shows you as " + termtext.Sanitize(w.Presence)
 		}
 		fmt.Printf("  %s (%s): %s\n", termtext.Sanitize(w.TeamName), termtext.Sanitize(w.TeamID), state)
 	}
